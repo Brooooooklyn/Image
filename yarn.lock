@@ -3615,10 +3615,17 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@rolldown/pluginutils@npm:^1.0.0, @rolldown/pluginutils@npm:^1.0.1":
+"@rolldown/pluginutils@npm:^1.0.0":
   version: 1.0.1
   resolution: "@rolldown/pluginutils@npm:1.0.1"
   checksum: 10c0/99d9b06d90196823e4d8c841f258db7a16e5dbba5824a2962b05d907b79f1ba929d56f22dd744fd530936e568c865ee56a719dc31e57e13bc0a8eb4764a8d8dd
+  languageName: node
+  linkType: hard
+
+"@rolldown/pluginutils@npm:^1.1.1":
+  version: 1.1.1
+  resolution: "@rolldown/pluginutils@npm:1.1.1"
+  checksum: 10c0/ee35ab757a5b6cc296a13abfd3b1f998ef141a6bf302f2d25eee53ab9cb1aea265bea0d55495664f02e91c38c3995c79773ea8e14213089d9c31c1821997b606
   languageName: node
   linkType: hard
 
@@ -4193,11 +4200,11 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@vitejs/plugin-react@npm:^6.3.0":
-  version: 6.3.0
-  resolution: "@vitejs/plugin-react@npm:6.3.0"
+"@vitejs/plugin-react@npm:^6.3.1":
+  version: 6.3.1
+  resolution: "@vitejs/plugin-react@npm:6.3.1"
   dependencies:
-    "@rolldown/pluginutils": "npm:^1.0.1"
+    "@rolldown/pluginutils": "npm:^1.1.1"
   peerDependencies:
     "@rolldown/plugin-babel": ^0.1.7 || ^0.2.0 || ^0.3.0
     babel-plugin-react-compiler: ^1.0.0
@@ -4210,49 +4217,49 @@ __metadata:
       optional: true
     oxc-transform-react:
       optional: true
-  checksum: 10c0/4a938ca2deda70f25738ae6c2397f03b22a0690205f1a519b84fb175542912d4a9db2343b5505c113bf5c7ab5975a504f8ff75a817f1c6716db0e12338289dbc
+  checksum: 10c0/1a73b6621e2d118bf374f1d55b29202dcaeadafb713646d67abf744d579cb47120f38a3134ddcc28be728be6be9edff0eee3f223d4bbe73bd24153c377cf6a66
   languageName: node
   linkType: hard
 
-"@void/deploy-cloudflare@npm:1.13.0":
-  version: 1.13.0
-  resolution: "@void/deploy-cloudflare@npm:1.13.0"
+"@void/deploy-cloudflare@npm:1.13.1":
+  version: 1.13.1
+  resolution: "@void/deploy-cloudflare@npm:1.13.1"
   dependencies:
-    "@void/deploy-core": "npm:1.13.0"
+    "@void/deploy-core": "npm:1.13.1"
     jsonc-parser: "npm:^3.3.1"
-  checksum: 10c0/faf1230e1d489449c6439828803d05b3345a2d76df0824b2abb32b636df74db5c057d017dfeecb40c759b17f3befb0462dd40e2af1fd8440a5ef84011fff213c
+  checksum: 10c0/ea5f95a8e265f2079656c750a5ea9e5331b74ab9c46a0370f1c109e9b9e51f28a65f709ae7b873fd4e1d340700b69de37c770b7d20680de5f5de19b9b63d053f
   languageName: node
   linkType: hard
 
-"@void/deploy-core@npm:1.13.0":
-  version: 1.13.0
-  resolution: "@void/deploy-core@npm:1.13.0"
-  checksum: 10c0/208b1e0834e72931a00c4585aec05562145a2f7593d15448cb1d665e115d6a1940225d2dafcf89595c338714b8ba649623b198e678564ccdf6d8184fc8c91cb7
+"@void/deploy-core@npm:1.13.1":
+  version: 1.13.1
+  resolution: "@void/deploy-core@npm:1.13.1"
+  checksum: 10c0/7781b19c8838b0236b202d716526012704f6bcdfae51494de6010e45775ed43d3b2dcf27a108b3e6d031d3667130f01695784394ea528631bab7232f81419bc6
   languageName: node
   linkType: hard
 
-"@void/edge@npm:1.13.0":
-  version: 1.13.0
-  resolution: "@void/edge@npm:1.13.0"
+"@void/edge@npm:1.13.1":
+  version: 1.13.1
+  resolution: "@void/edge@npm:1.13.1"
   dependencies:
-    "@void/deploy-core": "npm:1.13.0"
-  checksum: 10c0/b41f486d7aa19b050d45dc52d90091438c29a051d026a6ae0755816649d63cafa66c234937d8b59432dd906d8bfc465fa77fc257d53fc8180bc8b37e29c81c8b
+    "@void/deploy-core": "npm:1.13.1"
+  checksum: 10c0/2f551e2cdaff168da8f993b272f97b79ec1cb97a4b6bcdf0f9ff5d418f54cbc48c0a1cd6b9475d6e22f80434c0354e0420584af458c318a3364685e0c43d86d9
   languageName: node
   linkType: hard
 
-"@void/isr@npm:1.13.0":
-  version: 1.13.0
-  resolution: "@void/isr@npm:1.13.0"
+"@void/isr@npm:1.13.1":
+  version: 1.13.1
+  resolution: "@void/isr@npm:1.13.1"
   dependencies:
     "@cloudflare/workers-types": "npm:^5.20261129.1"
-    "@void/edge": "npm:1.13.0"
-  checksum: 10c0/d9588b74b33be2d8c414a3612aacbeb8ef95da899d4620bfed588c4340d3d9850dc9572dda3430086ccae3e9955c8c454b99977deee209e0cb3a8e71831ec12f
+    "@void/edge": "npm:1.13.1"
+  checksum: 10c0/2a6c55b92ba0d912873155e3819874980de4d9d24bcfc0c0d8b509195a1f4958765d23a92729994c0947928173228e1a2737b3925f8bb7b531dca176ea5636ea
   languageName: node
   linkType: hard
 
-"@void/md@npm:1.13.0":
-  version: 1.13.0
-  resolution: "@void/md@npm:1.13.0"
+"@void/md@npm:1.13.1":
+  version: 1.13.1
+  resolution: "@void/md@npm:1.13.1"
   dependencies:
     "@pierre/highlights": "npm:^0.6.0"
     gray-matter: "npm:^4.0.3"
@@ -4267,32 +4274,32 @@ __metadata:
     tinyglobby: "npm:^0.2.17"
   peerDependencies:
     vite: ^8.0.0
-    void: 1.13.0
-  checksum: 10c0/cbbae97b833f837234e927008da211278ae8cf5a4edc804a17ff2f83031e72a893904661a2a0de84a5d447d9f72ec53e9c384d2a799ae70796ff4ec970d769e4
+    void: 1.13.1
+  checksum: 10c0/f48c9b43ecd0675ff75c51bf293bd49fe70bb4c9e68c1a91c3452305ee6b9b14273569975af87b87b59b540906c5d634df2428a1bbd499f46d53d51de9a73117
   languageName: node
   linkType: hard
 
-"@void/platform@npm:1.13.0":
-  version: 1.13.0
-  resolution: "@void/platform@npm:1.13.0"
+"@void/platform@npm:1.13.1":
+  version: 1.13.1
+  resolution: "@void/platform@npm:1.13.1"
   dependencies:
-    "@void/deploy-core": "npm:1.13.0"
+    "@void/deploy-core": "npm:1.13.1"
     pathslash: "npm:^0.1.0"
-  checksum: 10c0/fd6e224a6700fc2e7e3bbf9d3a51c173baf50349b57b3d6ecda2954cb7f0d9cb764eeb0ae907348677f032ea6c3c9b7fff1288b043f34ea4e3f5f6bd45fde8ab
+  checksum: 10c0/0160f1d0399d84314ae51223793b2f3084e29e7445afe9b7e63851033eca46b4bc3381f84985dfbf03ea5ba13524a6e446c09196ad2cec30def91bef9beb71fd
   languageName: node
   linkType: hard
 
-"@void/react@npm:1.13.0":
-  version: 1.13.0
-  resolution: "@void/react@npm:1.13.0"
+"@void/react@npm:1.13.1":
+  version: 1.13.1
+  resolution: "@void/react@npm:1.13.1"
   dependencies:
-    "@vitejs/plugin-react": "npm:^6.3.0"
+    "@vitejs/plugin-react": "npm:^6.3.1"
   peerDependencies:
     react: ^19.0.0
     react-dom: ^19.0.0
     vite: ^8.0.0
-    void: 1.13.0
-  checksum: 10c0/89dc7790cd088f0d7647a71635172037338c63ff0d3face1441f81331f2f825e5924bf20408abee0ec867b640d30789963e330fb7ee36ef8a592292d07f85434
+    void: 1.13.1
+  checksum: 10c0/ec00350dcddd82d8af66e6e80a3ae0a17b248e66fd0d871d623183c18cd9ac521d7ab9a28d24b2774f9f81efd3048dda5b28ba58da2f18265b4da7d0998e52f6
   languageName: node
   linkType: hard
 
@@ -9755,9 +9762,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"void@npm:1.13.0":
-  version: 1.13.0
-  resolution: "void@npm:1.13.0"
+"void@npm:1.13.1":
+  version: 1.13.1
+  resolution: "void@npm:1.13.1"
   dependencies:
     "@cloudflare/build-output-utils": "npm:1.0.0-rc.6"
     "@cloudflare/config": "npm:1.0.0-rc.5"
@@ -9767,11 +9774,11 @@ __metadata:
     "@cloudflare/workers-types": "npm:^5.20261129.1"
     "@cloudflare/workers-utils": "npm:^0.59.0"
     "@napi-rs/keyring": "npm:^2.1.2"
-    "@void/deploy-cloudflare": "npm:1.13.0"
-    "@void/deploy-core": "npm:1.13.0"
-    "@void/edge": "npm:1.13.0"
-    "@void/isr": "npm:1.13.0"
-    "@void/platform": "npm:1.13.0"
+    "@void/deploy-cloudflare": "npm:1.13.1"
+    "@void/deploy-core": "npm:1.13.1"
+    "@void/edge": "npm:1.13.1"
+    "@void/isr": "npm:1.13.1"
+    "@void/platform": "npm:1.13.1"
     better-auth: "npm:^1.7.29"
     better-sqlite3: "npm:^13.2.0"
     blake3-jit: "npm:^1.1.1"
@@ -9814,7 +9821,7 @@ __metadata:
       optional: true
   bin:
     void: dist/cli/cli.mjs
-  checksum: 10c0/5fff6699c249ac4903ab3b2cea5b86d06545e36fe61c75965b7c416dae07829fbc1c2bcfc884ec053a9eb385768e4a3976d5ec8d12a6236836ccd3a9b3c98c92
+  checksum: 10c0/4e79e3c459134f04312df7ae5bc4593fe1b7ec6912fe32f092897fd4c403dd776babbc24c93bc9380c87eb4383251114a734ab55b1b67238f409af6ff0de517a
   languageName: node
   linkType: hard
 
@@ -9856,8 +9863,8 @@ __metadata:
     "@types/node": "npm:^26.0.0"
     "@types/react": "npm:^19.0.0"
     "@types/react-dom": "npm:^19.0.0"
-    "@void/md": "npm:1.13.0"
-    "@void/react": "npm:1.13.0"
+    "@void/md": "npm:1.13.1"
+    "@void/react": "npm:1.13.1"
     buffer: "npm:^6.0.0"
     chalk: "npm:^6.0.0"
     react: "npm:^19.2.1"
@@ -9865,7 +9872,7 @@ __metadata:
     tailwindcss: "npm:4.3.5"
     typescript: "npm:^7.0.0"
     vite: "npm:^8.0.0"
-    void: "npm:1.13.0"
+    void: "npm:1.13.1"
   languageName: unknown
   linkType: soft
 
