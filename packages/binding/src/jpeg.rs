@@ -72,8 +72,6 @@ struct OwnedMemDest {
   mgr: mozjpeg_sys::jpeg_destination_mgr,
   buffer: *mut u8,
   capacity: usize,
-  /// Bytes already emitted into buffers before the current one.
-  done: usize,
   outbuffer: *mut *mut u8,
   outsize: *mut usize,
 }
@@ -86,7 +84,9 @@ unsafe extern "C-unwind" fn owned_mem_dest_empty(
   cinfo: &mut mozjpeg_sys::jpeg_compress_struct,
 ) -> mozjpeg_sys::boolean {
   let state = &mut *(cinfo.dest as *mut OwnedMemDest);
-  let used = state.done + (state.capacity - state.mgr.free_in_buffer);
+  // The current buffer already holds every byte emitted so far, the prefix
+  // copied in from the previous buffer included.
+  let used = state.capacity - state.mgr.free_in_buffer;
   let new_capacity = state.capacity * 2;
   let new_buffer = libc::malloc(new_capacity) as *mut u8;
   if new_buffer.is_null() {
@@ -101,7 +101,6 @@ unsafe extern "C-unwind" fn owned_mem_dest_empty(
   libc::free(state.buffer as *mut libc::c_void);
   state.buffer = new_buffer;
   state.capacity = new_capacity;
-  state.done = used;
   state.mgr.next_output_byte = new_buffer.add(used);
   state.mgr.free_in_buffer = new_capacity - used;
   1
@@ -109,9 +108,8 @@ unsafe extern "C-unwind" fn owned_mem_dest_empty(
 
 unsafe extern "C-unwind" fn owned_mem_dest_term(cinfo: &mut mozjpeg_sys::jpeg_compress_struct) {
   let state = &mut *(cinfo.dest as *mut OwnedMemDest);
-  let used = state.done + (state.capacity - state.mgr.free_in_buffer);
   *state.outbuffer = state.buffer;
-  *state.outsize = used;
+  *state.outsize = state.capacity - state.mgr.free_in_buffer;
 }
 
 /// # Safety
@@ -137,7 +135,6 @@ unsafe fn create_owned_mem_dest(
     },
     buffer,
     capacity: MEM_DEST_INIT_SIZE,
-    done: 0,
     outbuffer,
     outsize,
   }))
@@ -482,6 +479,38 @@ mod tests {
     assert!(outsize > 2);
     assert_eq!(unsafe { *buf }, 0xff);
     assert_eq!(unsafe { *buf.add(1) }, 0xd8);
+    unsafe {
+      mozjpeg_sys::jpeg_destroy_decompress(&mut de_c_info);
+      mozjpeg_sys::jpeg_destroy_compress(&mut compress_c_info);
+      libc::free(buf as *mut libc::c_void);
+    }
+  }
+
+  #[test]
+  fn transcoded_output_length_matches_the_jpeg_stream() {
+    // Synthetic input whose lossless output spans several `OwnedMemDest` growths,
+    // so the growth bookkeeping is exercised: the reported length must end
+    // exactly at the stream's EOI marker, never past the allocation.
+    let rgb = image::RgbImage::from_fn(512, 512, |x, y| {
+      image::Rgb([(x * 7 % 256) as u8, (y * 13 % 256) as u8, ((x + y) % 256) as u8])
+    });
+    let mut cursor = Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 90)
+      .encode_image(&image::DynamicImage::ImageRgb8(rgb))
+      .expect("encode the synthetic fixture");
+    let source = cursor.into_inner();
+
+    let (buf, outsize, mut de_c_info, mut compress_c_info) =
+      unsafe { moz_jpeg_compress(&source, &JpegCompressOptions::default()) }
+        .expect("transcoding the synthetic fixture must succeed");
+    assert!(
+      outsize > MEM_DEST_INIT_SIZE,
+      "output must span at least one buffer growth, got {outsize} bytes"
+    );
+    assert_eq!(unsafe { *buf }, 0xff);
+    assert_eq!(unsafe { *buf.add(1) }, 0xd8);
+    let tail = unsafe { std::slice::from_raw_parts(buf.add(outsize - 2), 2) };
+    assert_eq!(tail, [0xff, 0xd9], "reported length must end at the EOI marker");
     unsafe {
       mozjpeg_sys::jpeg_destroy_decompress(&mut de_c_info);
       mozjpeg_sys::jpeg_destroy_compress(&mut compress_c_info);
