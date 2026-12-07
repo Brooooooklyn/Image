@@ -43,6 +43,13 @@ jobs:
           - host: windows-latest
             build: |
               python -m pip install meson
+              # libdeflate-sys 1.27 vendors libdeflate 1.27, whose lib_common.h includes
+              # <stdatomic.h> unless __STDC_NO_ATOMICS__ is defined. MSVC 14.5x defines
+              # that macro only in C11 mode, and libdeflate-sys's build.rs passes no
+              # /std:c11, so cl.exe fails every C source with C1189 ("C atomics require
+              # C11 or later"). Verified against the windows-latest image (MSVC
+              # 14.52.37025); remove once libdeflate-sys handles MSVC itself.
+              export CFLAGS_x86_64_pc_windows_msvc="/std:c11"
               yarn workspace @napi-rs/image build --target x86_64-pc-windows-msvc --features with_simd
             target: x86_64-pc-windows-msvc
           - host: macos-latest
