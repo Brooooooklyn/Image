@@ -22,6 +22,7 @@
     "buffer": "^6.0.0",
     "react": "^19.2.1",
     "react-dom": "^19.2.1",
+    "shiki": "^4.6.0",
     "void": "1.14.0"
   },
   "devDependencies": {
