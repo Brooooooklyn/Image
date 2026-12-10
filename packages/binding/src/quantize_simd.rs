@@ -1531,11 +1531,13 @@ pub(crate) mod test_override {
     OVERRIDE.with(|c| c.get())
   }
 
+  #[cfg(target_arch = "aarch64")]
   pub(crate) fn set(k: Option<OpaqueKernel>) {
     OVERRIDE.with(|c| c.set(k));
   }
 
   /// Runs `f` with [`super::detect`] forced to `k`, restoring the prior override after.
+  #[cfg(target_arch = "aarch64")]
   pub(crate) fn with<R>(k: OpaqueKernel, f: impl FnOnce() -> R) -> R {
     let prev = get();
     set(Some(k));

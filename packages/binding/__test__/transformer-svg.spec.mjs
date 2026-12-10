@@ -11,6 +11,21 @@ const ROOT_DIR = join(__DIRNAME, '..', '..', '..')
 
 const SVG = await fs.readFile(join(ROOT_DIR, 'input-debian.svg'))
 
+const hasDejavuSans = await fs.access('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf').then(
+  () => true,
+  () => false,
+)
+const fontTest = hasDejavuSans && !process.env.NAPI_RS_FORCE_WASI ? test : test.skip
+
+fontTest('SVG text uses system fonts for string and buffer input', (t) => {
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"><text x="20" y="200" font-family="DejaVu Sans" font-size="150">Hello</text></svg>'
+  const fromString = Transformer.fromSvg(svg).rawPixelsSync()
+  const fromBuffer = Transformer.fromSvg(Buffer.from(svg)).rawPixelsSync()
+  t.true(fromString.some((byte, i) => i % 4 === 3 && byte !== 0))
+  t.deepEqual(fromString, fromBuffer)
+})
+
 // The issue #159 SVG render-logic regressions live in their own spec file to keep the render-correctness
 // assertions isolated from the codec tests. They run on every binding — native (x86_64 + arm64) and
 // wasm32-wasip1-threads alike: the from_svg() fix is platform-independent and the freshly-built wasm
