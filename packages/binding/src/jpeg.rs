@@ -83,33 +83,37 @@ unsafe extern "C-unwind" fn owned_mem_dest_init(_cinfo: &mut mozjpeg_sys::jpeg_c
 unsafe extern "C-unwind" fn owned_mem_dest_empty(
   cinfo: &mut mozjpeg_sys::jpeg_compress_struct,
 ) -> mozjpeg_sys::boolean {
-  let state = &mut *(cinfo.dest as *mut OwnedMemDest);
+  let state = unsafe { &mut *(cinfo.dest as *mut OwnedMemDest) };
   // The current buffer already holds every byte emitted so far, the prefix
   // copied in from the previous buffer included.
   let used = state.capacity - state.mgr.free_in_buffer;
   let new_capacity = state.capacity * 2;
-  let new_buffer = libc::malloc(new_capacity) as *mut u8;
+  let new_buffer = unsafe { libc::malloc(new_capacity) as *mut u8 };
   if new_buffer.is_null() {
     // Same contract as libjpeg's own empty_mem_output_buffer: fail through the
     // error exit, which unwinds into `moz_jpeg_compress`'s catch_unwind.
-    if let Some(error_exit) = (&*cinfo.common.err).error_exit {
-      error_exit(&mut cinfo.common);
+    if let Some(error_exit) = unsafe { (&*cinfo.common.err).error_exit } {
+      unsafe { error_exit(&mut cinfo.common) };
     }
     return 0;
   }
-  std::ptr::copy_nonoverlapping(state.buffer, new_buffer, used);
-  libc::free(state.buffer as *mut libc::c_void);
+  unsafe {
+    std::ptr::copy_nonoverlapping(state.buffer, new_buffer, used);
+    libc::free(state.buffer as *mut libc::c_void);
+  }
   state.buffer = new_buffer;
   state.capacity = new_capacity;
-  state.mgr.next_output_byte = new_buffer.add(used);
+  state.mgr.next_output_byte = unsafe { new_buffer.add(used) };
   state.mgr.free_in_buffer = new_capacity - used;
   1
 }
 
 unsafe extern "C-unwind" fn owned_mem_dest_term(cinfo: &mut mozjpeg_sys::jpeg_compress_struct) {
-  let state = &mut *(cinfo.dest as *mut OwnedMemDest);
-  *state.outbuffer = state.buffer;
-  *state.outsize = state.capacity - state.mgr.free_in_buffer;
+  unsafe {
+    let state = &mut *(cinfo.dest as *mut OwnedMemDest);
+    *state.outbuffer = state.buffer;
+    *state.outsize = state.capacity - state.mgr.free_in_buffer;
+  }
 }
 
 /// # Safety
@@ -121,7 +125,7 @@ unsafe fn create_owned_mem_dest(
   outbuffer: *mut *mut u8,
   outsize: *mut usize,
 ) -> *mut OwnedMemDest {
-  let buffer = libc::malloc(MEM_DEST_INIT_SIZE) as *mut u8;
+  let buffer = unsafe { libc::malloc(MEM_DEST_INIT_SIZE) as *mut u8 };
   if buffer.is_null() {
     panic!("out of memory allocating JPEG output buffer");
   }
@@ -154,9 +158,9 @@ unsafe fn moz_jpeg_compress(
 )> {
   // Hoisted out of the closure so the error path below can release whatever the
   // closure allocated before libjpeg's error exit unwound out of it.
-  let mut de_c_info: mozjpeg_sys::jpeg_decompress_struct = std::mem::zeroed();
-  let mut compress_c_info: mozjpeg_sys::jpeg_compress_struct = std::mem::zeroed();
-  let mut err_handler = create_error_handler();
+  let mut de_c_info: mozjpeg_sys::jpeg_decompress_struct = unsafe { std::mem::zeroed() };
+  let mut compress_c_info: mozjpeg_sys::jpeg_compress_struct = unsafe { std::mem::zeroed() };
+  let mut err_handler = unsafe { create_error_handler() };
   let mut dest_state: *mut OwnedMemDest = std::ptr::null_mut();
   let mut buf: *mut u8 = std::ptr::null_mut();
   let mut outsize = 0usize;
@@ -397,7 +401,7 @@ mod tests {
         .nth(1)
         .and_then(|v| v.parse().ok())
         .expect("resident page count");
-      resident_pages * libc::sysconf(libc::_SC_PAGESIZE) as u64
+      resident_pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64
     }
     #[cfg(target_os = "macos")]
     {

@@ -418,16 +418,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@emnapi/core@npm:2.0.0-beta.2":
-  version: 2.0.0-beta.2
-  resolution: "@emnapi/core@npm:2.0.0-beta.2"
-  dependencies:
-    "@emnapi/wasi-threads": "npm:2.2.0"
-    tslib: "npm:^2.4.0"
-  checksum: 10c0/b59f3f2ac95a6d32b45d4fa030834bdf388700bed6ef024707da1ed0489af10d98b94afce86c1033a270b4e9a71b1ff72fec0e5620ffcff1248a2b203edcd057
-  languageName: node
-  linkType: hard
-
 "@emnapi/core@npm:2.0.0-beta.3":
   version: 2.0.0-beta.3
   resolution: "@emnapi/core@npm:2.0.0-beta.3"
@@ -445,6 +435,16 @@ __metadata:
     "@emnapi/wasi-threads": "npm:2.3.0"
     tslib: "npm:^2.4.0"
   checksum: 10c0/45118760033458a7c3e3c798e1cbcf3747e21fd0b4958bce11dddcd78e4684ec867672d536e5f8cbf066cb40ec9d422bc23a2e5dbf35d845c0a1da63f60f38a6
+  languageName: node
+  linkType: hard
+
+"@emnapi/core@npm:2.0.0-beta.6":
+  version: 2.0.0-beta.6
+  resolution: "@emnapi/core@npm:2.0.0-beta.6"
+  dependencies:
+    "@emnapi/wasi-threads": "npm:2.3.0"
+    tslib: "npm:^2.4.0"
+  checksum: 10c0/37936ef956454bb157e6818113e41b53845aa00390dda6da9c77101c1e906c1d869d6b4306e574ae632d47e2804cd8b3d15c0b8c2cd7013cec484a56d4a0d558
   languageName: node
   linkType: hard
 
@@ -476,15 +476,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@emnapi/runtime@npm:2.0.0-beta.2":
-  version: 2.0.0-beta.2
-  resolution: "@emnapi/runtime@npm:2.0.0-beta.2"
-  dependencies:
-    tslib: "npm:^2.4.0"
-  checksum: 10c0/d50727fb82133a273569aec52a0b30bf6483eb081d88c16a8bf19860b2214e24cec8e19cdea150601e098c2e695bd1e3b34569b828ae956ca71cb67580e63f9b
-  languageName: node
-  linkType: hard
-
 "@emnapi/runtime@npm:2.0.0-beta.3":
   version: 2.0.0-beta.3
   resolution: "@emnapi/runtime@npm:2.0.0-beta.3"
@@ -500,6 +491,15 @@ __metadata:
   dependencies:
     tslib: "npm:^2.4.0"
   checksum: 10c0/5b7351b3fca55f90cf25e35d7b3fbbf7bb07269e008ffafa3b0f0edfa721c6b26258ae9808441377559080442b98f74c547c26640f657355be56f1e9d473eb85
+  languageName: node
+  linkType: hard
+
+"@emnapi/runtime@npm:2.0.0-beta.6":
+  version: 2.0.0-beta.6
+  resolution: "@emnapi/runtime@npm:2.0.0-beta.6"
+  dependencies:
+    tslib: "npm:^2.4.0"
+  checksum: 10c0/65cdb74ffb0c12e6648f21221a166213e710b09f01cc9ce069f39b31a818e8ad261514ea1714f7deb6eff151fe1a7850ab9c125b5b6646dc50703daef331508f
   languageName: node
   linkType: hard
 
@@ -2084,9 +2084,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@napi-rs/cli@npm:3.11.1":
-  version: 3.11.1
-  resolution: "@napi-rs/cli@npm:3.11.1"
+"@napi-rs/cli@npm:3.12.0":
+  version: 3.12.0
+  resolution: "@napi-rs/cli@npm:3.12.0"
   dependencies:
     "@inquirer/prompts": "npm:^8.7.5"
     "@napi-rs/cross-toolchain": "npm:^1.0.5"
@@ -2114,7 +2114,7 @@ __metadata:
   bin:
     napi: dist/cli.js
     napi-raw: cli.mjs
-  checksum: 10c0/dfe2b1af2ce24d0b0734b429a0ed0bf3c1652b395a27e124992147e8994fafbdf8eed4363dce551c5ced62e17682d975a1f7725ebc3fbe20514ae4050bb2c143
+  checksum: 10c0/182940d9e5590a3dcf4db9539c78c4824162aa6dff9a76446b093eb25c04e219a9641f91c1be31ece015cf4bbf3338a736f94bbe8ab1e3b9b6c9cb19ed5da8ac
   languageName: node
   linkType: hard
 
@@ -2241,14 +2241,15 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@napi-rs/image-wasm32-wasi@npm:1.16.0":
-  version: 1.16.0
-  resolution: "@napi-rs/image-wasm32-wasi@npm:1.16.0"
+"@napi-rs/image-wasm32-wasi@npm:1.16.1":
+  version: 1.16.1
+  resolution: "@napi-rs/image-wasm32-wasi@npm:1.16.1"
   dependencies:
-    "@emnapi/core": "npm:2.0.0-beta.2"
-    "@emnapi/runtime": "npm:2.0.0-beta.2"
-    "@napi-rs/wasm-runtime": "npm:~1.2.6"
-  checksum: 10c0/6c9f18a4ec9f478df5bca877792858f7f9edf4ca5a30ee3199537f8fd19eedc17db18ba4f612751ec46af2e5efd49e7e61a5f45d967f91a8617ee5996aee2585
+    "@emnapi/core": "npm:2.0.0-beta.5"
+    "@emnapi/runtime": "npm:2.0.0-beta.5"
+    "@napi-rs/wasm-runtime": "npm:~1.3.0"
+  checksum: 10c0/726171a0922502e74b4b4f92cb3b33af65ac479599c7069381641ed1cddf1c987ad2a54a02359d4d0b4986994153e46eaf8caf30e8baa870aedca1df186921af
+  conditions: cpu=wasm32
   languageName: node
   linkType: hard
 
@@ -2325,11 +2326,11 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@napi-rs/image@workspace:packages/binding"
   dependencies:
-    "@emnapi/core": "npm:2.0.0-beta.5"
-    "@emnapi/runtime": "npm:2.0.0-beta.5"
-    "@napi-rs/cli": "npm:3.11.1"
-    "@napi-rs/wasm-runtime": "npm:1.2.7"
-    emnapi: "npm:2.0.0-beta.5"
+    "@emnapi/core": "npm:2.0.0-beta.6"
+    "@emnapi/runtime": "npm:2.0.0-beta.6"
+    "@napi-rs/cli": "npm:3.12.0"
+    "@napi-rs/wasm-runtime": "npm:1.3.0"
+    emnapi: "npm:2.0.0-beta.6"
   languageName: unknown
   linkType: soft
 
@@ -2829,19 +2830,19 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@napi-rs/wasm-runtime@npm:1.2.7, @napi-rs/wasm-runtime@npm:^1.2.2, @napi-rs/wasm-runtime@npm:~1.2.7":
-  version: 1.2.7
-  resolution: "@napi-rs/wasm-runtime@npm:1.2.7"
+"@napi-rs/wasm-runtime@npm:1.3.0, @napi-rs/wasm-runtime@npm:~1.3.0":
+  version: 1.3.0
+  resolution: "@napi-rs/wasm-runtime@npm:1.3.0"
   dependencies:
     "@tybys/wasm-util": "npm:^0.10.3"
   peerDependencies:
-    "@emnapi/core": ^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3
-    "@emnapi/runtime": ^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3
-  checksum: 10c0/aab492b488fd86563eacda3fe356db68d273d11ec0e999793445d964dc7bbbf9e9a4b80f9c2e243d084393ee53434e668ac1e7308deb44b87b9c18926667a801
+    "@emnapi/core": ^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3 || 2.0.0-beta.4 || 2.0.0-beta.5 || 2.0.0-beta.6
+    "@emnapi/runtime": ^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3 || 2.0.0-beta.4 || 2.0.0-beta.5 || 2.0.0-beta.6
+  checksum: 10c0/5b8472b42d289ef7a74e8092a6fb071ad593f10b19a1ee6072f8c4badb55d0ea471fcafab25a1bf645e6e6448c716ccb733e80527e560673299cb28ce514e69c
   languageName: node
   linkType: hard
 
-"@napi-rs/wasm-runtime@npm:^1.1.5, @napi-rs/wasm-runtime@npm:~1.2.6":
+"@napi-rs/wasm-runtime@npm:^1.1.5":
   version: 1.2.6
   resolution: "@napi-rs/wasm-runtime@npm:1.2.6"
   dependencies:
@@ -2850,6 +2851,18 @@ __metadata:
     "@emnapi/core": ^1.7.1 || 2.0.0-beta.2
     "@emnapi/runtime": ^1.7.1 || 2.0.0-beta.2
   checksum: 10c0/8fd47200ba18df97149dceb194d405cf1110c785f00c774746b8e6413c892c1cc3c3af41ebc6efee33b235e9f67b18ccc8c0fc35dfcd9c2f0567e5e782dac47e
+  languageName: node
+  linkType: hard
+
+"@napi-rs/wasm-runtime@npm:^1.2.2, @napi-rs/wasm-runtime@npm:~1.2.7":
+  version: 1.2.7
+  resolution: "@napi-rs/wasm-runtime@npm:1.2.7"
+  dependencies:
+    "@tybys/wasm-util": "npm:^0.10.3"
+  peerDependencies:
+    "@emnapi/core": ^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3
+    "@emnapi/runtime": ^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3
+  checksum: 10c0/aab492b488fd86563eacda3fe356db68d273d11ec0e999793445d964dc7bbbf9e9a4b80f9c2e243d084393ee53434e668ac1e7308deb44b87b9c18926667a801
   languageName: node
   linkType: hard
 
@@ -5595,15 +5608,15 @@ __metadata:
   languageName: node
   linkType: hard
 
-"emnapi@npm:2.0.0-beta.5":
-  version: 2.0.0-beta.5
-  resolution: "emnapi@npm:2.0.0-beta.5"
+"emnapi@npm:2.0.0-beta.6":
+  version: 2.0.0-beta.6
+  resolution: "emnapi@npm:2.0.0-beta.6"
   peerDependencies:
     node-addon-api: ">= 6.1.0"
   peerDependenciesMeta:
     node-addon-api:
       optional: true
-  checksum: 10c0/b68ea5151ce4e8b48e6a1c4525b3d1c4a41159fc011f071f03479cea3de26658cb0931192d5be261227d69d67cfdddf22f9a5fb938816829db38af68871f529f
+  checksum: 10c0/5b6cb844fc28e4b614ddd4e1d8bf824b036a490520a6228b6a59847f990da6570600927205327f7aa83b7cf60cc2931f750e456c4d5ae79bfaffee151ad5a3ea
   languageName: node
   linkType: hard
 
@@ -6497,7 +6510,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "image@workspace:."
   dependencies:
-    "@napi-rs/cli": "npm:3.11.1"
+    "@napi-rs/cli": "npm:3.12.0"
     "@taplo/cli": "npm:^0.7.0"
     "@types/node": "npm:^26.0.0"
     "@types/sharp": "npm:^0.32.0"
@@ -9857,7 +9870,7 @@ __metadata:
     "@fontsource-variable/space-grotesk": "npm:^5.2.10"
     "@napi-rs/canvas": "npm:^1.0.0"
     "@napi-rs/image": "npm:1.12.1"
-    "@napi-rs/image-wasm32-wasi": "npm:1.16.0"
+    "@napi-rs/image-wasm32-wasi": "npm:1.16.1"
     "@playwright/test": "npm:^1.50.0"
     "@tailwindcss/vite": "npm:4.3.5"
     "@types/node": "npm:^26.0.0"

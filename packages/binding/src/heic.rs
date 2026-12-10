@@ -99,6 +99,7 @@ pub fn is_heic(buf: &[u8]) -> bool {
 /// (and `image::Rgba`) expects straight/un-associated alpha. For a fully-opaque pixel
 /// (`a == 255`) this is the identity, so opaque camera HEICs round-trip exactly. The
 /// `+ a/2` term rounds to nearest instead of truncating; the result is clamped to the channel max.
+#[cfg(any(target_os = "macos", test))]
 #[inline]
 fn unpremultiply_u8(c: u8, a: u8) -> u8 {
   if a == 0 {
@@ -110,6 +111,7 @@ fn unpremultiply_u8(c: u8, a: u8) -> u8 {
 
 /// Un-premultiply a single 16-bit color channel by its alpha, recovering straight alpha.
 /// See [`unpremultiply_u8`]; identical logic scaled to the 16-bit channel max (65535).
+#[cfg(any(target_os = "macos", test))]
 #[inline]
 fn unpremultiply_u16(c: u16, a: u16) -> u16 {
   if a == 0 {

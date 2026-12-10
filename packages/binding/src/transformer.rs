@@ -12,7 +12,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use resvg::{
   tiny_skia,
-  usvg::{self, Options, fontdb::Database},
+  usvg::{self, FontdbResolver, Options, Resolvers},
 };
 
 use crate::{
@@ -22,7 +22,8 @@ use crate::{
   png::PngEncodeOptions,
 };
 
-static FONT_DB: once_cell::sync::OnceCell<Arc<Database>> = once_cell::sync::OnceCell::new();
+static FONT_RESOLVER: once_cell::sync::Lazy<FontdbResolver> =
+  once_cell::sync::Lazy::new(FontdbResolver::system);
 
 pub enum EncodeOptions {
   Png(PngEncodeOptions),
@@ -1063,20 +1064,14 @@ impl Transformer {
   #[napi]
   /// Support CSS3 color, e.g. rgba(255, 255, 255, .8)
   pub fn from_svg(input: Either<String, &[u8]>, background: Option<String>) -> Result<Transformer> {
-    let font_db = FONT_DB
-      .get_or_init(|| {
-        let mut fontdb = Database::new();
-        fontdb.load_system_fonts();
-        Arc::new(fontdb)
-      })
-      .clone();
-    let options = Options::<'_> {
-      fontdb: font_db,
+    let options = Options::default();
+    let resolvers = Resolvers {
+      font: &*FONT_RESOLVER,
       ..Default::default()
     };
     let tree = match input {
-      Either::A(a) => usvg::Tree::from_str(a.as_str(), &options),
-      Either::B(b) => usvg::Tree::from_data(b, &options),
+      Either::A(a) => usvg::Tree::from_str(a.as_str(), &options, &resolvers),
+      Either::B(b) => usvg::Tree::from_data(b, &options, &resolvers),
     }
     .map_err(|err| Error::from_reason(format!("{err}")))?;
     let svg_width = tree.size().width();
