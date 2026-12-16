@@ -4449,45 +4449,45 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@void/deploy-cloudflare@npm:1.16.0":
-  version: 1.16.0
-  resolution: "@void/deploy-cloudflare@npm:1.16.0"
+"@void/deploy-cloudflare@npm:1.17.1":
+  version: 1.17.1
+  resolution: "@void/deploy-cloudflare@npm:1.17.1"
   dependencies:
-    "@void/deploy-core": "npm:1.16.0"
+    "@void/deploy-core": "npm:1.17.1"
     jsonc-parser: "npm:^3.3.1"
-  checksum: 10c0/983e67da9dda91de379f76b11aa3731be2b9d805734fe56d7de78516ac8272956590b28e655c560af3cf4dd2c421fda63cc64fc19c00a2bd591fbb30cccb2f50
+  checksum: 10c0/d218ecc313b1de9e7ef1fc99ff01a5127a96cef2c3d1eb1360260fada5f327e5532e7520959e2232bd71f61bafa7712751bbcfca8e6ba48a152f4dd8fe4d3b0a
   languageName: node
   linkType: hard
 
-"@void/deploy-core@npm:1.16.0":
-  version: 1.16.0
-  resolution: "@void/deploy-core@npm:1.16.0"
-  checksum: 10c0/2a1ad9e02848ef5627fd79dfce6c959bf80ac8166c75e49f6c9df2e15be99544e9a734eb57ff9d6f1ed1177bfacf04c45a07a8faa25255eb5036cca3b90963e5
+"@void/deploy-core@npm:1.17.1":
+  version: 1.17.1
+  resolution: "@void/deploy-core@npm:1.17.1"
+  checksum: 10c0/7e2cdd99491fc9143a4335b087a3709cd0bee7f07a16c00ea950dc8f4030e39f4bda68e8b27b0209ee7750a3992f53d651e47aa7bd1db6ab744abe63245c2e4a
   languageName: node
   linkType: hard
 
-"@void/edge@npm:1.16.0":
-  version: 1.16.0
-  resolution: "@void/edge@npm:1.16.0"
+"@void/edge@npm:1.17.1":
+  version: 1.17.1
+  resolution: "@void/edge@npm:1.17.1"
   dependencies:
-    "@void/deploy-core": "npm:1.16.0"
-  checksum: 10c0/94309a853367d1d9da3b2cfeef4f45f92a99813cce25622f19136cf3a464c6fd05366a4067f37cd80cfd9acc875d875a94e8026abe5f594cad797ff59b06d800
+    "@void/deploy-core": "npm:1.17.1"
+  checksum: 10c0/8ba660c48cb7c90c60ceba48251edaeade9c540d937a7bd4c6c0ff0db454631aab7b23008d48348ea047ffc5989b2c7f1c3928bd22be27a9043ec6f570136be3
   languageName: node
   linkType: hard
 
-"@void/isr@npm:1.16.0":
-  version: 1.16.0
-  resolution: "@void/isr@npm:1.16.0"
+"@void/isr@npm:1.17.1":
+  version: 1.17.1
+  resolution: "@void/isr@npm:1.17.1"
   dependencies:
     "@cloudflare/workers-types": "npm:^5.20261208.1"
-    "@void/edge": "npm:1.16.0"
-  checksum: 10c0/0f0ca9e6ade1dafadd03ae365e0e4cd29606e674bd212bad18a803fc3a280c2030923bf43d4c8febbe676677d8bda9a12610cbaf0222d58d11bf3dbe9e9a5a3f
+    "@void/edge": "npm:1.17.1"
+  checksum: 10c0/1059c78a3aa2fb7384ed8d1bec62787e18095956953c548de240bb5c6346461d8a3968af17530735a91ec7dbe089757517cd43484539da8863225100f8bc0c97
   languageName: node
   linkType: hard
 
-"@void/md@npm:1.16.0":
-  version: 1.16.0
-  resolution: "@void/md@npm:1.16.0"
+"@void/md@npm:1.17.1":
+  version: 1.17.1
+  resolution: "@void/md@npm:1.17.1"
   dependencies:
     "@pierre/highlights": "npm:^0.6.0"
     gray-matter: "npm:^4.0.3"
@@ -4502,32 +4502,32 @@ __metadata:
     tinyglobby: "npm:^0.2.17"
   peerDependencies:
     vite: ^8.0.0
-    void: 1.16.0
-  checksum: 10c0/52d72d004310e8fa6f2302ad04a5b0ef79f90e8da084d1bfedbfa60f608c5a034741c3fba5bf108d80f6a3e38e9c7373f74df4b9823063a5ce65e74e8c714dd3
+    void: 1.17.1
+  checksum: 10c0/d9d60cf7575052aeba8649c5379831d509b2b60a983fb532dc790701721f73cd4fbde1d20671c94f067074af3fe944bf4685c8f47f91fc51a7bf8f173f4b39aa
   languageName: node
   linkType: hard
 
-"@void/platform@npm:1.16.0":
-  version: 1.16.0
-  resolution: "@void/platform@npm:1.16.0"
+"@void/platform@npm:1.17.1":
+  version: 1.17.1
+  resolution: "@void/platform@npm:1.17.1"
   dependencies:
-    "@void/deploy-core": "npm:1.16.0"
+    "@void/deploy-core": "npm:1.17.1"
     pathslash: "npm:^0.1.0"
-  checksum: 10c0/d410c429593928765e2f97952e69cfee7974acabd9c9297404da90f5f4acf3ee5b769a214d13f89f504fb425a909bcc10a05b418d2ffdd4a3b689a707550b33f
+  checksum: 10c0/bc6fb5c1fd66e49a867c61c98c4c3bbbff1e294321fdcc261da4487ab157e0724300c217214f01666241257ae55ded6581d537f5f280498eec7e3cb913f5346f
   languageName: node
   linkType: hard
 
-"@void/react@npm:1.16.0":
-  version: 1.16.0
-  resolution: "@void/react@npm:1.16.0"
+"@void/react@npm:1.17.1":
+  version: 1.17.1
+  resolution: "@void/react@npm:1.17.1"
   dependencies:
     "@vitejs/plugin-react": "npm:^6.3.1"
   peerDependencies:
     react: ^19.0.0
     react-dom: ^19.0.0
     vite: ^8.0.0
-    void: 1.16.0
-  checksum: 10c0/608b783ae8558360e48fa36b10bf92e8eb1c0799af48be652df92b62d101203426f756498519b2c3a39fa1b39db6e8ded40dcd2f610c016fdb4c170bfeb51411
+    void: 1.17.1
+  checksum: 10c0/36a322688355e96df29d4e64b9d299532e98a00c794e15b9fd72e015b60b6ecb0ad9c86b0adb280bab92a096a745ef8c606f3070f3ba35e19076cabb9d5b4a1c
   languageName: node
   linkType: hard
 
@@ -10317,9 +10317,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"void@npm:1.16.0":
-  version: 1.16.0
-  resolution: "void@npm:1.16.0"
+"void@npm:1.17.1":
+  version: 1.17.1
+  resolution: "void@npm:1.17.1"
   dependencies:
     "@cloudflare/build-output-utils": "npm:1.0.2"
     "@cloudflare/config": "npm:1.1.1"
@@ -10331,11 +10331,11 @@ __metadata:
     "@cloudflare/workers-types": "npm:^5.20261208.1"
     "@cloudflare/workers-utils": "npm:^0.64.0"
     "@napi-rs/keyring": "npm:^2.1.2"
-    "@void/deploy-cloudflare": "npm:1.16.0"
-    "@void/deploy-core": "npm:1.16.0"
-    "@void/edge": "npm:1.16.0"
-    "@void/isr": "npm:1.16.0"
-    "@void/platform": "npm:1.16.0"
+    "@void/deploy-cloudflare": "npm:1.17.1"
+    "@void/deploy-core": "npm:1.17.1"
+    "@void/edge": "npm:1.17.1"
+    "@void/isr": "npm:1.17.1"
+    "@void/platform": "npm:1.17.1"
     better-auth: "npm:^1.7.30"
     better-sqlite3: "npm:^13.2.0"
     blake3-jit: "npm:^1.1.1"
@@ -10379,7 +10379,7 @@ __metadata:
       optional: true
   bin:
     void: dist/cli/cli.mjs
-  checksum: 10c0/2cac5cf0a0be83d108428a3ce13c4b8f017e0a5e86ed1c6701a5d1c443316432be42806092ee9ac8ab418435e76c33c7f27cbf728f4c3caa6bc80e4e49b44dda
+  checksum: 10c0/a4fd20f66c44d9d3ab07fffc1177515b5062e49cefa06751c859995edfa581cfb98b792187497fcb723d1f0e716ecda2ca2c0e8c3be8b939a57bbb99bdc79af3
   languageName: node
   linkType: hard
 
@@ -10421,8 +10421,8 @@ __metadata:
     "@types/node": "npm:^26.0.0"
     "@types/react": "npm:^19.0.0"
     "@types/react-dom": "npm:^19.0.0"
-    "@void/md": "npm:1.16.0"
-    "@void/react": "npm:1.16.0"
+    "@void/md": "npm:1.17.1"
+    "@void/react": "npm:1.17.1"
     buffer: "npm:^6.0.0"
     chalk: "npm:^6.0.0"
     react: "npm:^19.2.1"
@@ -10431,7 +10431,7 @@ __metadata:
     tailwindcss: "npm:4.3.5"
     typescript: "npm:^7.0.0"
     vite: "npm:^8.0.0"
-    void: "npm:1.16.0"
+    void: "npm:1.17.1"
   languageName: unknown
   linkType: soft
 
