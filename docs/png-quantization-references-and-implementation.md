@@ -585,7 +585,7 @@ comparable baseline-vs-PR.
 
 ---
 
-## 11. The 2026-12 algorithmic pass — byte-identical, about 10x fewer instructions
+## 11. The 2026-12 algorithmic pass — byte-identical, 8x to 22x fewer instructions
 
 The profile of the previous state was dominated by work that did not depend on the answer:
 every query scanned the whole palette, every histogram pass hashed every pixel again, and
@@ -597,8 +597,8 @@ algorithms and keeps every output byte.
 | Stage | Before | Now |
 |---|---|---|
 | Histogram (`quantize/histogram.rs`) | two hash maps (counts, importance), then a sort | one open-addressing table filled in one pass, radix-sorted; the table then maps pixels to entries |
-| Median cut (`quantize/cut.rs`) | exact 256-bit comparison for every split plane | `f64` screen with an error bound; exact arithmetic only for planes the screen cannot separate |
-| K-means, split-merge, merge-down (`quantize/index.rs`) | exhaustive scan per color per pass | colors grouped into Oklab cubes; each cube is scanned against only the entries that can win somewhere in it, and cluster moments are updated only for colors that moved |
+| Median cut (`quantize/cut.rs`) | per-axis sort and exact 256-bit comparison for every split plane | moments summed per channel value, the larger half of a cut derived from its parent; an `f64` bound rules out most values without visiting their colors; exact arithmetic only for planes the screen cannot separate |
+| K-means, split-merge, merge-down (`quantize/index.rs`) | exhaustive scan per color per pass | colors grouped into Oklab cubes; each cube is scanned against only the entries that can win somewhere in it, and a color is looked at again only if a palette entry that changed could affect it |
 | Dither | exhaustive scan per pixel | the same cube lists built on first use, behind a small direct-mapped cache of `want` colors |
 | Lab conversion (`lab.rs`) | iterative `f64` cube roots; 64 KB linear-to-sRGB table | cube root from a small chord table plus one correction step; a 4 KB table with one threshold check |
 | Quality, retry, merge-down | dithered every intermediate palette | palettes are fitted and scored first; only the winner is dithered |
@@ -608,9 +608,15 @@ algorithms and keeps every output byte.
 - **Candidate lists are conservative.** An entry is dropped from a cube only if another
   entry is at least as good at every point of the cube, by an integer bound. The scan over
   the rest compares `(distance, index)`, so the lowest index still wins ties.
-- **The split screen only rejects.** A plane is skipped only when its `f64` score is below
-  the best by more than the accumulated rounding error; everything else, and any box where
-  the bound is not trustworthy, goes through the exact comparison.
+- **Unchanged entries keep their colors.** Between two k-means passes a color can only change
+  cluster if its own entry changed or a changed entry is now nearer, so only those are
+  compared. If its own entry changed, or the palette size did, it is searched afresh.
+- **The split screen only rejects.** A plane is skipped only when its `f64` score, or an upper
+  bound of it, is below the best by more than the accumulated rounding error; everything
+  else, and any box where the bound is not trustworthy, goes through the exact comparison.
+  The upper bound (`interior_bound`) says that a plane between two colors sharing a channel
+  value cannot beat the planes on either side by more than the variance among those colors
+  allows.
 - **Error diffusion is still serial** and performs the same IEEE-754 operations in the same
   order; only the integer search inside it changed.
 
@@ -631,14 +637,14 @@ subtracted; wall time is the best of 7 on 4 vCPUs.
 
 ```
                      before      now    ratio     before     now   ratio
-default              8532 M    787 M    10.8x     730 ms   119 ms   6.1x
-default_merge_down  12310 M    995 M    12.4x    1231 ms   137 ms   9.0x
-max_quality_75       7032 M    727 M     9.7x     648 ms   113 ms   5.8x
-colors/16            4325 M    601 M     7.2x     426 ms    83 ms   5.2x
-colors/64            5740 M    676 M     8.5x     534 ms    98 ms   5.5x
-colors/256           8349 M    789 M    10.6x     700 ms   106 ms   6.6x
-no_dither/256        7804 M    590 M    13.2x     646 ms    76 ms   8.5x
-translucent sprite  18564 M   1260 M    14.7x     950 ms   145 ms   6.6x
+default              8532 M    627 M    13.6x     640 ms    78 ms   8.2x
+default_merge_down  12310 M    848 M    14.5x    1068 ms   100 ms  10.6x
+max_quality_75       7032 M    598 M    11.8x     510 ms    85 ms   6.0x
+colors/16            4325 M    536 M     8.1x     416 ms    73 ms   5.7x
+colors/64            5740 M    565 M    10.2x     482 ms    75 ms   6.4x
+colors/256           8349 M    628 M    13.3x     613 ms    75 ms   8.2x
+no_dither/256        7804 M    429 M    18.2x     522 ms    52 ms  10.0x
+translucent sprite  18564 M    842 M    22.0x     817 ms   100 ms   8.1x
 ```
 
 Wall time gains less than the instruction count because the old code spread more of its work

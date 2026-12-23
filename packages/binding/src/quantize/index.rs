@@ -13,8 +13,10 @@
 //! * **Any translucency**: the score contains `4000·Δα²`, which dwarfs typical color
 //!   distances, so visiting the palette by increasing `Δα` ([`AlphaOrder`]) ends the scan
 //!   after a few entries.
-//! * **Lloyd iterations** move few entries between clusters, so [`Clusters`] keeps the
-//!   integer moments of each cluster and only updates them for entries that changed.
+//! * **Lloyd iterations** change only part of the palette and move few entries between
+//!   clusters. [`Clusters`] therefore keeps the previous assignment and each cluster's integer
+//!   moments, compares an entry only with what changed around it, and updates the moments only
+//!   for entries that moved.
 //!
 //! Ties always resolve to the lowest palette index, exactly like the exhaustive scan
 //! (`super::nearest_oklab`, kept as the test reference).
@@ -148,6 +150,33 @@ impl Candidates {
     out.pad();
     nearest
   }
+
+  /// Copies into `out` the candidates that can be as near as `r` to some point of the cube:
+  /// the test of [`Self::narrow`] against a given entry.
+  #[inline(always)]
+  fn rivals_of(&self, r: OkLab, lo: [i32; 3], side: i32, out: &mut Candidates) {
+    let c2 = lo.map(|v| 2 * v + side - 1);
+    let key = |l: i32, a: i32, b: i32, norm: i32| norm - (c2[0] * l + c2[1] * a + c2[2] * b);
+    let r_key = key(r.l, r.a, r.b, r.l * r.l + r.a * r.a + r.b * r.b);
+    out.len = 0;
+    for at in (0..self.len).step_by(LANES) {
+      let l: &[i32; LANES] = self.l[at..][..LANES].try_into().unwrap();
+      let a: &[i32; LANES] = self.a[at..][..LANES].try_into().unwrap();
+      let b: &[i32; LANES] = self.b[at..][..LANES].try_into().unwrap();
+      let norm: &[i32; LANES] = self.norm[at..][..LANES].try_into().unwrap();
+      let mut keep = [false; LANES];
+      for j in 0..LANES {
+        let l1 = (l[j] - r.l).abs() + (a[j] - r.a).abs() + (b[j] - r.b).abs();
+        keep[j] = key(l[j], a[j], b[j], norm[j]) - r_key <= (side - 1) * l1;
+      }
+      let mut mask = lane_mask(keep, self.len - at);
+      while mask != 0 {
+        out.push_from(self, at + mask.trailing_zeros() as usize);
+        mask &= mask - 1;
+      }
+    }
+    out.pad();
+  }
 }
 
 /// Bit `j` set for every true lane `j < len`.
@@ -163,16 +192,55 @@ fn lane_mask(lanes: [bool; LANES], len: usize) -> u32 {
   }
 }
 
+/// A set of palette indices.
+#[derive(Clone, Copy, Default)]
+struct IdSet([u64; MAX_PALETTE / 64]);
+
+impl IdSet {
+  const ALL: Self = IdSet([u64::MAX; MAX_PALETTE / 64]);
+
+  #[inline(always)]
+  fn insert(&mut self, id: u8) {
+    self.0[id as usize / 64] |= 1 << (id % 64);
+  }
+
+  #[inline(always)]
+  fn contains(&self, id: u8) -> bool {
+    self.0[id as usize / 64] >> (id % 64) & 1 != 0
+  }
+
+  #[inline(always)]
+  fn intersects(&self, other: &IdSet) -> bool {
+    let mut common = 0;
+    for (a, b) in self.0.iter().zip(&other.0) {
+      common |= a & b;
+    }
+    common != 0
+  }
+}
+
+impl FromIterator<u8> for IdSet {
+  #[inline(always)]
+  fn from_iter<I: IntoIterator<Item = u8>>(ids: I) -> Self {
+    let mut set = IdSet::default();
+    for id in ids {
+      set.insert(id);
+    }
+    set
+  }
+}
+
 /// A palette prepared for nearest-entry queries. Build once per palette.
 pub(super) struct PaletteIndex {
   pub(super) labs: Vec<OkLab>,
   pub(super) alpha: Vec<u8>,
   /// The `a == 255` entries.
   opaque: Candidates,
-  /// Entries with `0 < a < 255`, most opaque first.
-  translucent: Vec<u8>,
   /// Every entry by ascending `(alpha, index)`.
   by_alpha: Vec<u8>,
+  /// Where the entries with `a > 0` and those with `a == 255` start in `by_alpha`.
+  visible_from: usize,
+  opaque_from: usize,
 }
 
 impl PaletteIndex {
@@ -193,19 +261,29 @@ impl PaletteIndex {
     opaque.pad();
     let mut by_alpha: Vec<u8> = (0..palette.len()).map(|i| i as u8).collect();
     by_alpha.sort_by_key(|&i| alpha[i as usize]);
-    let translucent = by_alpha
-      .iter()
-      .rev()
-      .copied()
-      .filter(|&i| (1..255).contains(&alpha[i as usize]))
-      .collect();
+    let start_of = |a: u8| by_alpha.partition_point(|&i| alpha[i as usize] < a);
     PaletteIndex {
+      visible_from: start_of(1),
+      opaque_from: start_of(255),
       labs,
       alpha,
       opaque,
-      translucent,
       by_alpha,
     }
+  }
+
+  /// The entries a visible pixel may map to, by ascending `(alpha, index)`: everything but
+  /// the reserved `a == 0` slot, unless the palette holds nothing else.
+  fn eligible(&self) -> &[u8] {
+    match &self.by_alpha[self.visible_from..] {
+      [] => &self.by_alpha,
+      visible => visible,
+    }
+  }
+
+  /// The entries with `0 < a < 255`, by ascending `(alpha, index)`.
+  fn translucent(&self) -> &[u8] {
+    &self.by_alpha[self.visible_from..self.opaque_from]
   }
 
   /// `true` when every entry is fully opaque: `pdist` is then a plain squared distance.
@@ -226,27 +304,29 @@ impl PaletteIndex {
     self.distance(q, qa, id) + dim_penalty(guard, ea) + vanish_penalty(guard, ea)
   }
 
-  /// Can a translucent entry beat the opaque entry `nearest` (a position in `within`) for
-  /// some opaque query of the cube? The comparison uses the largest distance to the opaque
-  /// entry and only the `4000·Δα²` term of the translucent one, a lower bound of its score
-  /// under any guard.
+  /// The translucent entries that can beat an opaque entry at `nearest` for some opaque query
+  /// of the cube. The comparison uses the largest distance to the opaque entry and only the
+  /// `4000·Δα²` term of the translucent one, a lower bound of its score under any guard.
   #[inline(always)]
-  fn translucent_can_win(
-    &self,
-    within: &Candidates,
-    nearest: usize,
-    lo: [i32; 3],
-    side: i32,
-  ) -> bool {
-    let Some(&most_opaque) = self.translucent.first() else {
-      return false;
-    };
+  fn translucent_rivals(&self, nearest: OkLab, lo: [i32; 3], side: i32) -> &[u8] {
+    let entries = self.translucent();
+    if entries.is_empty() {
+      return entries;
+    }
     let far = |lo: i32, e: i32| ((lo - e).abs().max((lo + side - 1 - e).abs())) as i64;
-    let l = far(lo[0], within.l[nearest]);
-    let a = far(lo[1], within.a[nearest]);
-    let b = far(lo[2], within.b[nearest]);
-    let da = 255 - self.alpha[most_opaque as usize] as i64;
-    da * da * ALPHA_WEIGHT_LAB <= l * l + a * a + b * b
+    let l = far(lo[0], nearest.l);
+    let a = far(lo[1], nearest.a);
+    let b = far(lo[2], nearest.b);
+    let bound = l * l + a * a + b * b;
+    let mut from = entries.len();
+    while from > 0 {
+      let da = 255 - self.alpha[entries[from - 1] as usize] as i64;
+      if da * da * ALPHA_WEIGHT_LAB > bound {
+        break;
+      }
+      from -= 1;
+    }
+    &entries[from..]
   }
 }
 
@@ -257,7 +337,7 @@ fn guard_terms(guard: i32, entry: i32) -> i32 {
   drop * drop * (super::DIM_WEIGHT as i32 + super::VANISH_WEIGHT as i32 * drop)
 }
 
-/// The palette sorted by distance in alpha from one query alpha, with everything a score
+/// Palette entries sorted by distance in alpha from one query alpha, with everything a score
 /// needs that depends only on the two alphas.
 pub(super) struct AlphaOrder {
   qa: u8,
@@ -294,37 +374,19 @@ impl AlphaOrder {
     }
   }
 
-  /// Rebuilds the order for query alpha `qa` and the most common guard alpha, `guard`. `skip_transparent` leaves out the reserved
-  /// `a == 0` slot (a visible pixel must never vanish into it) unless the palette holds
-  /// nothing else.
-  pub(super) fn rebuild(
-    &mut self,
-    palette: &PaletteIndex,
-    qa: u8,
-    guard: u8,
-    skip_transparent: bool,
-  ) {
-    let alpha_of = |i: usize| palette.alpha[palette.by_alpha[i] as usize];
-    let n = palette.by_alpha.len();
-    let mut first = 0;
-    if skip_transparent {
-      first = palette
-        .by_alpha
-        .partition_point(|&i| palette.alpha[i as usize] == 0);
-      if first == n {
-        first = 0;
-      }
-    }
+  /// Rebuilds the order from `entries` (ascending by alpha) for query alpha `qa` and the most
+  /// common guard alpha, `guard`.
+  pub(super) fn rebuild(&mut self, palette: &PaletteIndex, entries: &[u8], qa: u8, guard: u8) {
+    let alpha_of = |i: usize| palette.alpha[entries[i] as usize];
+    let n = entries.len();
     // Merge outwards from `qa`: entries below it on the left, the rest on the right.
-    let mut right =
-      first + palette.by_alpha[first..].partition_point(|&i| palette.alpha[i as usize] < qa);
+    let mut right = entries.partition_point(|&i| palette.alpha[i as usize] < qa);
     let mut left = right;
     self.qa = qa;
     self.guard = guard;
-    self.len = n - first;
+    self.len = n;
     for at in 0..self.len {
-      let take_left =
-        left > first && (right == n || qa - alpha_of(left - 1) <= alpha_of(right) - qa);
+      let take_left = left > 0 && (right == n || qa - alpha_of(left - 1) <= alpha_of(right) - qa);
       let i = if take_left {
         left -= 1;
         left
@@ -332,7 +394,7 @@ impl AlphaOrder {
         right += 1;
         right - 1
       };
-      let id = palette.by_alpha[i];
+      let id = entries[i];
       let (lab, ea) = (palette.labs[id as usize], palette.alpha[id as usize]);
       let da = qa as i32 - ea as i32;
       self.l[at] = lab.l;
@@ -360,14 +422,23 @@ impl AlphaOrder {
   /// integer score additionally floors the color term, so
   /// `|screen - score| <= 8·2^-24·score + 1`. Entries within [`Self::slack`] of the best
   /// screened score are compared exactly; usually that is just the winner.
+  ///
+  /// `rival` is an entry outside the order (or in it) with its score; it is returned unless an
+  /// entry of the order beats it.
   #[inline(always)]
-  pub(super) fn nearest(&self, palette: &PaletteIndex, q: OkLab, guard: u8) -> usize {
+  pub(super) fn nearest(
+    &self,
+    palette: &PaletteIndex,
+    q: OkLab,
+    guard: u8,
+    rival: Option<(i64, usize)>,
+  ) -> usize {
     if guard == self.guard {
-      self.scan(palette, q, guard, |at, _| {
+      self.scan(palette, q, guard, rival, |at, _| {
         self.base[at..][..LANES].try_into().unwrap()
       })
     } else {
-      self.scan(palette, q, guard, |at, guard| {
+      self.scan(palette, q, guard, rival, |at, guard| {
         let alpha: &[i32; LANES] = self.alpha[at..][..LANES].try_into().unwrap();
         let mut base: [f32; LANES] = self.floor[at..][..LANES].try_into().unwrap();
         for j in 0..LANES {
@@ -386,10 +457,19 @@ impl AlphaOrder {
     palette: &PaletteIndex,
     q: OkLab,
     guard: u8,
+    rival: Option<(i64, usize)>,
     base: impl Fn(usize, i32) -> [f32; LANES],
   ) -> usize {
+    let (mut winner, mut winner_score) = match rival {
+      Some((score, id)) => (id, Some(score)),
+      None => (usize::MAX, None),
+    };
+    let mut best = winner_score.map_or(f32::INFINITY, |s| s as f32);
+    if self.len == 0 || self.floor[0] > Self::slack(best) {
+      debug_assert!(winner != usize::MAX);
+      return winner;
+    }
     let mut screened = [[0.0f32; LANES]; MAX_PALETTE / LANES];
-    let mut best = f32::INFINITY;
     let mut scanned = 0;
     for (block, score) in screened[..self.len.div_ceil(LANES)].iter_mut().enumerate() {
       let at = block * LANES;
@@ -419,8 +499,6 @@ impl AlphaOrder {
     }
 
     let limit = Self::slack(best);
-    let mut winner = usize::MAX;
-    let mut winner_score = None;
     for (block, score) in screened[..scanned].iter().enumerate() {
       let mut near = [false; LANES];
       for j in 0..LANES {
@@ -575,53 +653,94 @@ impl EntrySet {
   /// alpha); otherwise the score is the plain clustering `pdist`.
   #[inline(always)]
   fn assign<S: Sink>(&self, palette: &PaletteIndex, guarded: bool, sink: &mut S) {
-    let mut alpha_order = AlphaOrder::empty();
+    let is_changed = sink.changed();
+    let changed: Vec<u8> = palette
+      .eligible()
+      .iter()
+      .copied()
+      .filter(|&i| is_changed.contains(i))
+      .collect();
+    let mut orders = Orders {
+      all: AlphaOrder::empty(),
+      changed: AlphaOrder::empty(),
+    };
     let mut row = self.opaque;
     while row < self.len {
-      let qa = self.alpha[row];
-      // Entries are visible (`a > 0`), so the reserved transparent slot is never eligible.
-      alpha_order.rebuild(palette, qa, if guarded { qa } else { 0 }, true);
-      while row < self.len && self.alpha[row] == qa {
-        self.assign_by_alpha(palette, guarded, &alpha_order, row, sink);
-        row += 1;
-      }
+      let run = self.alpha[row..]
+        .iter()
+        .take_while(|&&a| a == self.alpha[row]);
+      let end = row + run.count();
+      self.assign_run(palette, guarded, &changed, row..end, &mut orders, sink);
+      row = end;
     }
-
     if self.opaque == 0 {
       return;
     }
-    if palette.opaque.len == 0 || !palette.translucent.is_empty() {
-      alpha_order.rebuild(palette, 255, if guarded { 255 } else { 0 }, true);
-    }
     if palette.opaque.len == 0 {
-      for row in 0..self.opaque {
-        self.assign_by_alpha(palette, guarded, &alpha_order, row, sink);
-      }
+      self.assign_run(
+        palette,
+        guarded,
+        &changed,
+        0..self.opaque,
+        &mut orders,
+        sink,
+      );
       return;
     }
 
+    let translucent = &mut orders.all;
+    translucent.rebuild(
+      palette,
+      palette.translucent(),
+      255,
+      if guarded { 255 } else { 0 },
+    );
     let mut coarse = Candidates::empty();
     let mut fine = Candidates::empty();
+    // The changed opaque entries, those that matter in the current coarse cube, and those that
+    // matter in the current fine cube.
+    let mut moved = Candidates::empty();
+    let mut moved_coarse = Candidates::empty();
+    let mut moved_fine = Candidates::empty();
+    for i in (0..palette.opaque.len).filter(|&i| is_changed.contains(palette.opaque.id[i])) {
+      moved.push_from(&palette.opaque, i);
+    }
+    moved.pad();
     let mut scan = Scan::empty();
     let mut batch = Batch::empty();
-    let mut coarse_key = u32::MAX;
+    let (mut coarse_key, mut moved_key) = (u32::MAX, u32::MAX);
     for (i, &(key, start)) in self.cubes.iter().enumerate() {
+      let (coarse_lo, fine_lo) = cube_corners(key);
+      let (coarse_side, fine_side) = (1 << COARSE_BITS, 1 << FINE_BITS);
+      if let Some(nearest) = sink.unaffected(i) {
+        let nearest = palette.labs[nearest as usize];
+        if key >> 6 != moved_key {
+          moved_key = key >> 6;
+          moved.rivals_of(nearest, coarse_lo, coarse_side, &mut moved_coarse);
+        }
+        moved_coarse.rivals_of(nearest, fine_lo, fine_side, &mut moved_fine);
+        let rivals = palette.translucent_rivals(nearest, fine_lo, fine_side);
+        if moved_fine.len == 0 && !rivals.iter().any(|&i| is_changed.contains(i)) {
+          continue;
+        }
+      }
+
       let start = start as usize;
       let end = self.cubes.get(i + 1).map_or(self.opaque, |c| c.1 as usize);
-      let (coarse_lo, fine_lo) = cube_corners(key);
       if key >> 6 != coarse_key {
         coarse_key = key >> 6;
-        palette
-          .opaque
-          .narrow(coarse_lo, 1 << COARSE_BITS, &mut coarse);
+        palette.opaque.narrow(coarse_lo, coarse_side, &mut coarse);
       }
-      let nearest = coarse.narrow(fine_lo, 1 << FINE_BITS, &mut fine);
-      if palette.translucent_can_win(&coarse, nearest, fine_lo, 1 << FINE_BITS) {
-        for row in start..end {
-          self.assign_by_alpha(palette, guarded, &alpha_order, row, sink);
-        }
-        continue;
-      }
+      let nearest = coarse.id[coarse.narrow(fine_lo, fine_side, &mut fine)];
+      let rivals = palette.translucent_rivals(palette.labs[nearest as usize], fine_lo, fine_side);
+      let candidates = fine.id[..fine.len].iter().chain(rivals).copied().collect();
+      sink.enter(
+        i,
+        CubeState {
+          candidates,
+          nearest,
+        },
+      );
       scan.load(&fine);
       for at in (start..end).step_by(BATCH) {
         let len = (end - at).min(BATCH);
@@ -632,27 +751,70 @@ impl EntrySet {
           .zip(&batch.distance)
           .take(len.div_ceil(LANES));
         for (block, (id, distance)) in blocks.enumerate() {
-          let first = block * LANES;
-          sink.block(at + first, (len - first).min(LANES), id, distance);
+          let first = at + block * LANES;
+          let len = (at + len - first).min(LANES);
+          if rivals.is_empty() {
+            sink.block(first, len, id, distance);
+            continue;
+          }
+          for j in 0..len {
+            let rival = (distance[j] as i64, id[j] as usize);
+            self.assign_row(palette, guarded, translucent, first + j, Some(rival), sink);
+          }
         }
       }
     }
   }
 
-  /// [`Self::assign`] for a single row whose winner depends on alpha. (A closure here would be
-  /// compiled as a function of its own, without the caller's target features.)
+  /// [`Self::assign`] for `rows`, which share one alpha, when the winner depends on it.
   #[inline(always)]
-  fn assign_by_alpha<S: Sink>(
+  fn assign_run<S: Sink>(
+    &self,
+    palette: &PaletteIndex,
+    guarded: bool,
+    changed: &[u8],
+    rows: std::ops::Range<usize>,
+    orders: &mut Orders,
+    sink: &mut S,
+  ) {
+    let qa = self.alpha[rows.start];
+    let guard = if guarded { qa } else { 0 };
+    let (mut has_all, mut has_changed) = (false, false);
+    for row in rows {
+      let incumbent = sink.incumbent(row);
+      let order = if incumbent.is_some() {
+        if !std::mem::replace(&mut has_changed, true) {
+          orders.changed.rebuild(palette, changed, qa, guard);
+        }
+        &orders.changed
+      } else {
+        if !std::mem::replace(&mut has_all, true) {
+          orders.all.rebuild(palette, palette.eligible(), qa, guard);
+        }
+        &orders.all
+      };
+      self.assign_row(palette, guarded, order, row, incumbent, sink);
+    }
+  }
+
+  /// Maps `row` to the best of `rival` and the entries of `order`.
+  #[inline(always)]
+  fn assign_row<S: Sink>(
     &self,
     palette: &PaletteIndex,
     guarded: bool,
     order: &AlphaOrder,
     row: usize,
+    rival: Option<(i64, usize)>,
     sink: &mut S,
   ) {
     let (q, qa) = (self.lab(row), self.alpha[row]);
-    let id = order.nearest(palette, q, if guarded { qa } else { 0 });
-    sink.single(row, id, palette.distance(q, qa, id));
+    let id = order.nearest(palette, q, if guarded { qa } else { 0 }, rival);
+    let distance = match rival {
+      Some((distance, rival)) if rival == id => distance,
+      _ => palette.distance(q, qa, id),
+    };
+    sink.single(row, id, distance);
   }
 
   /// Nearest candidate of each of the `len <= BATCH` rows from `at` on.
@@ -714,6 +876,12 @@ impl EntrySet {
       }
     }
   }
+}
+
+/// Scratch orders of [`EntrySet::assign_run`]: all eligible entries, and the changed ones.
+struct Orders {
+  all: AlphaOrder,
+  changed: AlphaOrder,
 }
 
 /// Rows [`EntrySet::nearest_opaque`] handles at once.
@@ -789,8 +957,41 @@ impl Scan {
   }
 }
 
-/// Receives the assignments [`EntrySet::assign`] finds.
+/// What an assignment knows about a fine cube.
+#[derive(Clone, Copy)]
+struct CubeState {
+  /// Includes the winner of every row.
+  candidates: IdSet,
+  /// The opaque entry nearest the centre.
+  nearest: u8,
+}
+
+impl CubeState {
+  const UNKNOWN: Self = CubeState {
+    candidates: IdSet::ALL,
+    nearest: 0,
+  };
+}
+
+/// Receives the assignments [`EntrySet::assign`] finds, and may know some of them already.
 trait Sink {
+  /// The palette entries that differ from the palette the sink's previous assignment is for.
+  fn changed(&self) -> IdSet {
+    IdSet::ALL
+  }
+  /// If no entry that could win in fine cube `cube` (by position) has changed, the one that is
+  /// nearest its centre. A row of the cube then keeps its assignment unless one of
+  /// [`Self::changed`] is nearer now.
+  fn unaffected(&self, _cube: usize) -> Option<u8> {
+    None
+  }
+  /// The rows of fine cube `cube` are about to be assigned.
+  fn enter(&mut self, _cube: usize, _state: CubeState) {}
+  /// The previous assignment of `row` and its `pdist`, if that entry has not changed. Any
+  /// better one is then among [`Self::changed`].
+  fn incumbent(&self, _row: usize) -> Option<(i64, usize)> {
+    None
+  }
   /// Rows `at .. at + len` (`len <= LANES`, all opaque) map to the OPAQUE entries `id` at
   /// squared Oklab distance `distance`, which is their `pdist`.
   fn block(&mut self, at: usize, len: usize, id: &[u8; LANES], distance: &[u32; LANES]);
@@ -808,6 +1009,28 @@ pub(super) struct Moments {
   pub(super) sse: u64,
 }
 
+impl Moments {
+  #[inline(always)]
+  fn combine(&mut self, other: &Moments, f: impl Fn(u64, u64) -> u64) {
+    for (sum, v) in self.lab.iter_mut().zip(other.lab) {
+      *sum = f(*sum, v);
+    }
+    self.alpha = f(self.alpha, other.alpha);
+    self.weight = f(self.weight, other.weight);
+    self.sse = f(self.sse, other.sse);
+  }
+
+  #[inline(always)]
+  fn add(&mut self, other: &Moments) {
+    self.combine(other, u64::wrapping_add);
+  }
+
+  #[inline(always)]
+  fn subtract(&mut self, other: &Moments) {
+    self.combine(other, u64::wrapping_sub);
+  }
+}
+
 /// `Σ w·(l, a, b)`, `Σ w`, and `Σ w·(l² + a² + b²)` over the opaque rows of a cluster.
 #[derive(Clone, Copy, Default)]
 struct OpaqueSums {
@@ -818,13 +1041,17 @@ struct OpaqueSums {
 /// K-means state: a weighted [`EntrySet`] and its assignment to the last palette it was
 /// [assigned](Clusters::assign) to.
 ///
-/// All sums are integers, so the opaque rows are updated incrementally: an entry that keeps
-/// its cluster contributes nothing to a pass, and the squared error follows from the moments
-/// (`Σ w|x-c|² = Σ w|x|² - 2c·Σ w·x + |c|²·Σ w`) instead of being summed per entry. `u64` is
-/// ample: `Σ w` is at most the pixel count, `|x|² < 2^30` and `pdist < 2^31`, so nothing
-/// overflows below 2^33 pixels, 32 GiB of RGBA input. The arithmetic wraps, and the squared
-/// error is a difference taken modulo 2^64, so in practice it is the SSE itself (`< 2^28`
-/// per opaque pixel) that has to fit.
+/// A pass touches only what the palette change can have affected. Rows of a fine cube are
+/// revisited only if an entry that could win there, before or now, has changed; translucent
+/// rows are compared only with the changed entries unless they lost their own.
+///
+/// All sums are integers, so they are updated incrementally too: an entry that keeps its
+/// cluster contributes nothing to a pass, and the squared error of opaque pairs follows from
+/// the moments (`Σ w|x-c|² = Σ w|x|² - 2c·Σ w·x + |c|²·Σ w`) instead of being summed per
+/// entry. `u64` is ample: `Σ w` is at most the pixel count, `|x|² < 2^30` and
+/// `pdist < 2^31`, so nothing overflows below 2^33 pixels, 32 GiB of RGBA input. The
+/// arithmetic wraps, and the squared error is a difference taken modulo 2^64, so in practice
+/// it is the SSE itself (`< 2^28` per opaque pixel) that has to fit.
 pub(super) struct Clusters<'a> {
   pub(super) set: &'a EntrySet,
   /// The weighted entries, in the order the set was built from.
@@ -840,6 +1067,11 @@ pub(super) struct Clusters<'a> {
   /// Everything `opaque` cannot express: the moments of translucent rows, and the squared
   /// error of opaque rows assigned to a translucent centroid (as `sse` only).
   other: Vec<Moments>,
+  /// `pdist` of every row that counts towards `other`.
+  distance: Vec<u32>,
+  /// One state per fine cube. It may be from an earlier pass than the last: a cube is passed
+  /// over only while the winners it had then still stand.
+  cubes: Vec<CubeState>,
 }
 
 impl<'a> Clusters<'a> {
@@ -853,6 +1085,8 @@ impl<'a> Clusters<'a> {
       cluster: vec![0; set.len + LANES],
       opaque: Vec::new(),
       other: Vec::new(),
+      distance: vec![0; set.len],
+      cubes: vec![CubeState::UNKNOWN; set.cubes.len()],
     }
   }
 
@@ -868,9 +1102,23 @@ impl<'a> Clusters<'a> {
     if fresh {
       self.opaque.clear();
       self.opaque.resize(palette.len(), OpaqueSums::default());
+      self.other.clear();
+      self.other.resize(palette.len(), Moments::default());
     }
-    self.other.clear();
-    self.other.resize(palette.len(), Moments::default());
+    // Without a previous palette every index has changed, those beyond the new one included:
+    // `cluster` may still hold them.
+    let (mut changed, mut was_translucent) = (IdSet::ALL, IdSet::default());
+    if !fresh {
+      let pairs = || (0..=u8::MAX).zip(self.palette.iter().zip(palette));
+      changed = pairs()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, _)| i)
+        .collect();
+      was_translucent = pairs()
+        .filter(|(_, (a, _))| a.a != 255)
+        .map(|(i, _)| i)
+        .collect();
+    }
     let mut sink = ClusterSink {
       set: self.set,
       palette,
@@ -878,9 +1126,18 @@ impl<'a> Clusters<'a> {
       cluster: &mut self.cluster,
       opaque: &mut self.opaque,
       other: &mut self.other,
+      distance: &mut self.distance,
+      cubes: &mut self.cubes,
       fresh,
+      changed,
+      was_translucent,
+      mixed: true,
     };
     assign_clusters(self.set, &index, &mut sink);
+    if index.opaque.len == 0 {
+      // The rows were not visited cube by cube.
+      self.cubes.fill(CubeState::UNKNOWN);
+    }
     self.palette.clear();
     self.palette.extend_from_slice(palette);
     self.labs = index.labs;
@@ -942,8 +1199,16 @@ struct ClusterSink<'a> {
   cluster: &'a mut [u8],
   opaque: &'a mut [OpaqueSums],
   other: &'a mut [Moments],
-  /// `cluster` holds no previous assignment.
+  distance: &'a mut [u32],
+  cubes: &'a mut [CubeState],
+  /// There is no previous assignment.
   fresh: bool,
+  /// Entries that differ from the previous palette.
+  changed: IdSet,
+  /// Entries that were not fully opaque in the previous palette.
+  was_translucent: IdSet,
+  /// A row of the current cube may have been assigned to one of `was_translucent`.
+  mixed: bool,
 }
 
 impl ClusterSink<'_> {
@@ -968,11 +1233,59 @@ impl ClusterSink<'_> {
     }
     to.second = to.second.wrapping_add(second);
   }
+
+  /// What `row` contributes to `other` when its `pdist` is `distance`.
+  #[inline(always)]
+  fn contribution(&self, row: usize, distance: u32) -> Moments {
+    let w = self.weight[row];
+    let mut m = Moments {
+      sse: w.wrapping_mul(distance as u64),
+      ..Moments::default()
+    };
+    if row >= self.set.opaque {
+      let lab = self.set.lab(row);
+      m.lab = [lab.l, lab.a, lab.b].map(|c| (c as u64).wrapping_mul(w));
+      m.alpha = (self.set.alpha[row] as u64).wrapping_mul(w);
+      m.weight = w;
+    }
+    m
+  }
 }
 
 impl Sink for ClusterSink<'_> {
   #[inline(always)]
-  fn block(&mut self, at: usize, len: usize, id: &[u8; LANES], _distance: &[u32; LANES]) {
+  fn changed(&self) -> IdSet {
+    self.changed
+  }
+
+  #[inline(always)]
+  fn unaffected(&self, cube: usize) -> Option<u8> {
+    let state = &self.cubes[cube];
+    (!state.candidates.intersects(&self.changed)).then_some(state.nearest)
+  }
+
+  #[inline(always)]
+  fn enter(&mut self, cube: usize, state: CubeState) {
+    let previous = std::mem::replace(&mut self.cubes[cube], state);
+    self.mixed = previous.candidates.intersects(&self.was_translucent);
+  }
+
+  #[inline(always)]
+  fn incumbent(&self, row: usize) -> Option<(i64, usize)> {
+    let id = self.cluster[row];
+    // Opaque pairs have no distance on record.
+    let recorded = row >= self.set.opaque || self.was_translucent.contains(id);
+    (recorded && !self.changed.contains(id)).then(|| (self.distance[row] as i64, id as usize))
+  }
+
+  #[inline(always)]
+  fn block(&mut self, at: usize, len: usize, id: &[u8; LANES], distance: &[u32; LANES]) {
+    if self.mixed && !self.fresh {
+      for j in 0..len {
+        self.single(at + j, id[j] as usize, distance[j] as i64);
+      }
+      return;
+    }
     // Byte `j` is non-zero when row `at + j` changes its cluster.
     let mut changed = if self.fresh {
       u64::MAX
@@ -990,27 +1303,32 @@ impl Sink for ClusterSink<'_> {
 
   #[inline(always)]
   fn single(&mut self, row: usize, id: usize, distance: i64) {
-    let w = self.weight[row];
-    let sse = w.wrapping_mul(distance as u64);
-    if row < self.set.opaque {
-      if self.fresh || self.cluster[row] as usize != id {
+    let distance = distance as u32;
+    let opaque = row < self.set.opaque;
+    let previous = self.cluster[row];
+    if !self.fresh && (!opaque || self.was_translucent.contains(previous)) {
+      if previous as usize == id
+        && self.distance[row] == distance
+        && !self.changed.contains(previous)
+      {
+        return;
+      }
+      let m = self.contribution(row, self.distance[row]);
+      self.other[previous as usize].subtract(&m);
+    }
+    if opaque {
+      if self.fresh || previous as usize != id {
         self.reassign(row, id);
       }
       // `Clusters::moments` derives the error of opaque pairs from the sums.
-      if self.palette[id].a != 255 {
-        self.other[id].sse = self.other[id].sse.wrapping_add(sse);
+      if self.palette[id].a == 255 {
+        return;
       }
-      return;
     }
     self.cluster[row] = id as u8;
-    let lab = self.set.lab(row);
-    let m = &mut self.other[id];
-    for (sum, c) in m.lab.iter_mut().zip([lab.l, lab.a, lab.b]) {
-      *sum += c as u64 * w;
-    }
-    m.alpha += self.set.alpha[row] as u64 * w;
-    m.weight += w;
-    m.sse = m.sse.wrapping_add(sse);
+    self.distance[row] = distance;
+    let m = self.contribution(row, distance);
+    self.other[id].add(&m);
   }
 }
 
@@ -1250,11 +1568,12 @@ impl<'a> NearestGrid<'a> {
       list
     });
     let fine = &mut self.fine;
-    let nearest = narrow(coarse, fine_lo, 1 << FINE_BITS, fine);
-    if self
+    let nearest = coarse.id[narrow(coarse, fine_lo, 1 << FINE_BITS, fine)];
+    let nearest = self.palette.labs[nearest as usize];
+    let rivals = self
       .palette
-      .translucent_can_win(coarse, nearest, fine_lo, 1 << FINE_BITS)
-    {
+      .translucent_rivals(nearest, fine_lo, 1 << FINE_BITS);
+    if !rivals.is_empty() {
       return Self::MIXED;
     }
     let first = self.blocks.len();
@@ -1284,11 +1603,11 @@ impl<'a> NearestGrid<'a> {
     }
     let order = self.orders[want.a as usize].get_or_insert_with(|| {
       let mut order = Box::new(AlphaOrder::empty());
-      order.rebuild(self.palette, want.a, want.a, true);
+      order.rebuild(self.palette, self.palette.eligible(), want.a, want.a);
       order
     });
     let q = rgb_to_oklab(want.r, want.g, want.b);
-    order.nearest(self.palette, q, guard)
+    order.nearest(self.palette, q, guard, None)
   }
 }
 
@@ -1433,7 +1752,7 @@ mod tests {
       let entries = entries(&mut rng, &palette);
       let set = EntrySet::new(&entries);
       let mut clusters = Clusters::new(&set, &entries);
-      for step in 0..4 {
+      for step in 0..8 {
         clusters.assign(&palette);
         let mut expected = vec![Moments::default(); palette.len()];
         let mut members = vec![Vec::new(); palette.len()];
@@ -1466,9 +1785,9 @@ mod tests {
         let objective: u128 = expected.iter().map(|m| m.sse as u128).sum();
         assert_eq!(clusters.objective(), objective, "step {step}");
 
-        // Move a few entries (sometimes across the opaque/translucent line), then change
-        // the palette size once.
-        for _ in 0..1 + palette.len() / 4 {
+        // Move many entries, one or none (sometimes across the opaque/translucent line), and
+        // change the palette size on the way. `assign` only revisits what a change affects.
+        for _ in 0..[1 + palette.len() / 4, 1, 0][step % 3] {
           let i = rng.below(palette.len() as u64) as usize;
           let a = if rng.below(4) == 0 {
             rng.byte()
@@ -1479,6 +1798,9 @@ mod tests {
         }
         if step == 2 && palette.len() > 1 {
           palette.pop();
+        }
+        if step == 5 && palette.len() < 256 {
+          palette.push(RGBA8::new(rng.byte(), rng.byte(), rng.byte(), 255));
         }
       }
     }

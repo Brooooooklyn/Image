@@ -1,26 +1,33 @@
-//! Floating-point screen for the Wu split search of [`super::median_cut`].
+//! Fast, exact version of the Wu split search of [`super::median_cut`].
 //!
-//! The split rule is exact: `super::MCBox::compute_best_split` scores every cut position of
-//! every axis as an `i128` rational and keeps the first maximum. Nearly all of those
-//! positions are nowhere near the maximum, so [`SplitSearch::best_split`] first scores them
-//! in `f64` (autovectorized, no 256-bit compares), then runs the exact comparison on the few
-//! positions whose float score lies within a proven error bound of the best one. The winner
-//! is therefore the SAME `(axis, position)` the exhaustive integer search returns, on every
-//! platform: floats only decide which positions cannot win.
+//! The split rule is exact: `super::MCBox::compute_best_split` sorts a box along every axis,
+//! scores every cut position as an `i128` rational and keeps the first maximum. Nearly all of
+//! those positions are nowhere near the maximum, and [`SplitSearch::best_split`] proves that
+//! for most of them without looking at them:
+//!
+//! 1. The moments of every channel value ([`Bins`]) are enough to score, in `f64`, the cuts
+//!    BETWEEN two values of a channel. Summing them takes one pass over the rows, and only
+//!    for the smaller half of every cut: the other half has the rest of the parent's.
+//! 2. The cuts inside a bin (rows that share the channel value, ordered by color) are bounded
+//!    from above using the variance within the bin; see [`interior_bound`]. Only bins whose
+//!    bound reaches the best score so far have their rows visited.
+//! 3. The few cuts that score within a proven rounding-error bound of the best are compared
+//!    exactly.
+//!
+//! The winner is therefore the SAME cut the exhaustive integer search returns, on every
+//! platform: floats only decide which cuts cannot win.
 
 use super::{
   ALPHA_WEIGHT, BestSplit, ColorCount, MCBox, Moments, cmp_ratio, packed, split_reduction,
 };
 use crate::quantize_simd::multiversion;
 use rgb::RGBA8;
+use std::cell::Cell;
 
 /// Total box weight up to which the screen is used. Far above the population cap the
-/// quantizer applies; it keeps every prefix moment (`<= 255 · weight`) an exact `f64` integer
-/// and the exact comparison inside `i128`.
+/// quantizer applies; it keeps every moment (`<= 6 · 255² · weight`) an exact `f64` integer and
+/// the exact comparison inside `i128`.
 const MAX_WEIGHT: u64 = 1 << 32;
-
-/// Positions scored per chunk; only chunks whose maximum is close to the best are revisited.
-const CHUNK: usize = 64;
 
 /// One histogram entry as the split search reads it.
 #[derive(Clone, Copy)]
@@ -58,7 +65,8 @@ impl CutRow {
     }
   }
 
-  /// Sort key of packed color `key` along `axis`: the channel value, then the color.
+  /// Sort key of packed color `key` along `axis`: the channel value, then the color. A cut
+  /// keeps the rows up to some key.
   #[inline(always)]
   pub(super) fn axis_key(key: u32, axis: usize) -> u64 {
     (channel(key, axis) as u64) << 32 | key as u64
@@ -71,20 +79,29 @@ fn channel(key: u32, axis: usize) -> usize {
   (key >> (24 - 8 * axis)) as usize & 0xff
 }
 
-/// Prefix moments of a run of rows: `Σ w·feature` and `Σ w`. Exact integers.
+/// Moments of a set of rows: `Σ w·feature` and `Σ w`. Exact integers.
 #[derive(Clone, Copy, Default)]
-struct Prefix {
+#[repr(C)]
+struct Sums {
   s: [f64; 4],
   n: f64,
 }
 
-impl Prefix {
+impl Sums {
   #[inline(always)]
-  fn add(&mut self, row: &CutRow) {
+  fn add(&mut self, other: &Sums) {
     for c in 0..4 {
-      self.s[c] += row.feature[c] as f64 * row.weight;
+      self.s[c] += other.s[c];
     }
-    self.n += row.weight;
+    self.n += other.n;
+  }
+
+  #[inline(always)]
+  fn subtract(&mut self, other: &Sums) {
+    for c in 0..4 {
+      self.s[c] -= other.s[c];
+    }
+    self.n -= other.n;
   }
 
   fn moments(&self) -> Moments {
@@ -93,17 +110,116 @@ impl Prefix {
       s: self.s.map(|v| v as i128),
     }
   }
+
+  /// `|v|²` under the channel weights of [`Moments::term_num`].
+  #[inline(always)]
+  fn norm(v: [f64; 4]) -> f64 {
+    let [r, g, b, a] = [v[0] * v[0], v[1] * v[1], v[2] * v[2], v[3] * v[3]];
+    (r + g) + (b + ALPHA_WEIGHT as f64 * a)
+  }
 }
 
-/// A run of [`CHUNK`] consecutive cut positions of one axis.
-struct Chunk {
-  axis: usize,
-  /// Index of the chunk's first row; it scores the cuts right after each of its rows.
-  start: usize,
-  /// Moments of all rows before `start`.
-  before: Prefix,
-  /// Largest float score in the chunk.
-  max: f64,
+/// Moments of the rows that share one value of a channel. Exact integers.
+#[derive(Clone, Copy, Default)]
+#[repr(C, align(64))]
+struct Bin {
+  sums: Sums,
+  /// `Σ w·|feature|²`.
+  square: f64,
+}
+
+impl Bin {
+  #[inline(always)]
+  fn of(row: &CutRow) -> Self {
+    let feature = row.feature.map(|c| c as f64);
+    Bin {
+      sums: Sums {
+        s: feature.map(|c| c * row.weight),
+        n: row.weight,
+      },
+      square: Sums::norm(feature) * row.weight,
+    }
+  }
+
+  #[inline(always)]
+  fn add(&mut self, other: &Bin) {
+    self.sums.add(&other.sums);
+    self.square += other.square;
+  }
+
+  /// `Σ w·|feature - mean of the bin|²`, never less than the true value.
+  #[inline(always)]
+  fn variance(&self) -> f64 {
+    let between = Sums::norm(self.sums.s) / self.sums.n;
+    // Both terms are at most `square` and accurate to a few units of 2^-53.
+    (self.square - between).max(0.0) + self.square * (1.0 / (1u64 << 48) as f64)
+  }
+}
+
+/// The range of values of one channel in [`Bins`].
+#[derive(Clone, Copy, Default)]
+struct Span {
+  /// The first value, and where its bin is.
+  first: usize,
+  at: usize,
+  /// 0 if the channel is constant: `first` is then its value, and it has no bins.
+  len: usize,
+}
+
+/// The [`Bin`]s of a box, for every channel that varies. Meaningless for a box of one row.
+#[derive(Default)]
+pub(super) struct Bins {
+  spans: [Span; 4],
+  bins: Vec<Bin>,
+}
+
+impl Bins {
+  fn varies(&self, c: usize) -> bool {
+    self.spans[c].len > 0
+  }
+
+  /// `(value, bin)` for every value of channel `c` in its range. Bins may be empty.
+  #[inline(always)]
+  fn channel(&self, c: usize) -> impl Iterator<Item = (usize, &Bin)> {
+    let Span { first, at, len } = self.spans[c];
+    (first..).zip(&self.bins[at..at + len])
+  }
+
+  fn total(&self) -> Sums {
+    let mut total = Sums::default();
+    let widest = (0..4).max_by_key(|&c| self.spans[c].len).unwrap_or(0);
+    for (_, bin) in self.channel(widest) {
+      total.add(&bin.sums);
+    }
+    total
+  }
+
+  /// Removes the rows counted in `part`, which has the same ranges.
+  fn subtract(&mut self, part: &Bins) {
+    for (span, other) in self.spans.iter().zip(&part.spans) {
+      debug_assert_eq!((span.first, span.len), (other.first, other.len));
+      let bins = &mut self.bins[span.at..span.at + span.len];
+      for (bin, other) in bins.iter_mut().zip(&part.bins[other.at..]) {
+        bin.sums.subtract(&other.sums);
+        bin.square -= other.square;
+      }
+    }
+  }
+
+  /// Shrinks the ranges to the values that occur.
+  fn trim(&mut self) {
+    for span in &mut self.spans {
+      let bins = &self.bins[span.at..span.at + span.len];
+      let used = |bin: &Bin| bin.sums.n > 0.0;
+      let Some(skip) = bins.iter().position(used) else {
+        continue;
+      };
+      let end = bins.iter().rposition(used).map_or(0, |last| last + 1);
+      span.first += skip;
+      span.at += skip;
+      span.len = if end - skip > 1 { end - skip } else { 0 };
+    }
+  }
 }
 
 /// Box-wide constants of the float score.
@@ -113,22 +229,183 @@ struct Center {
   n: f64,
 }
 
+impl Center {
+  /// Float score of the cut that keeps `left`: the SSE reduction divided by the box weight,
+  /// `|x|² / (n·(N - n))` with `x = Σ w·(feature - mean)` over the rows kept.
+  #[inline(always)]
+  fn score(&self, left: &Sums) -> f64 {
+    let mut x = [0.0; 4];
+    for c in 0..4 {
+      x[c] = left.s[c] - left.n * self.mean[c];
+    }
+    Sums::norm(x) / (left.n * (self.n - left.n))
+  }
+}
+
+/// Upper bound of `sqrt(score)` over the cuts inside `bin`, where `from` is the weight before
+/// the bin and `ends` is the larger score of the cuts on either side of it.
+///
+/// A cut inside keeps a part of the bin with weight `t·M` and moments `t·Q + δ`, where `M` and
+/// `Q` are the bin's own.
+///
+/// * Without `δ` the point `(x, n)` lies on the segment between the two ends, and
+///   `|x|²/(n·(N-n)) = (|x|²/n + |x|²/(N-n))/N` is convex, so the score is at most `ends`.
+/// * `δ` is the between-part deviation of splitting the bin in two, so by the decomposition
+///   Wu's method itself rests on `|δ|² <= t(1-t)·M·V`, with `V` the variance within the bin.
+///   Hence `|δ|²/(n·(N-n))` is at most `M·V/4` over the smaller `n·(N-n)` of the two ends.
+///   Since `n >= t·M` and `N-n >= (1-t)·M`, it is also at most `V/(N - from)` and
+///   `V/(from + M)`, which covers the first and the last bin.
+///
+/// The triangle inequality combines both.
+#[inline(always)]
+fn interior_bound(bin: &Bin, from: f64, ends: f64, n: f64) -> f64 {
+  let (m, variance) = (bin.sums.n, bin.variance());
+  let to = from + m;
+  let edge = (from * (n - from)).min(to * (n - to));
+  // `edge` is 0 for the first and last bin; the quotient is then infinite.
+  let deviation = (m * variance / (4.0 * edge)).min(variance / (n - from).max(to));
+  ends.sqrt() + deviation.sqrt()
+}
+
+/// A cut that may be the best.
+struct Candidate {
+  axis: usize,
+  /// [`CutRow::axis_key`] of the last row kept, or a key between it and the next row's.
+  last: u64,
+  left: Sums,
+  score: f64,
+}
+
+/// A bin that may hold the best cut in its interior.
+struct OpenBin {
+  channel: usize,
+  value: usize,
+  /// Moments of the rows before the bin.
+  before: Sums,
+  /// [`interior_bound`].
+  bound: f64,
+}
+
 /// Reusable buffers of the split search.
-#[derive(Default)]
 pub(super) struct SplitSearch {
-  /// The box's rows in `(channel, packed)` order for axes 1..=3.
-  sorted: [Vec<CutRow>; 3],
-  chunks: Vec<Chunk>,
+  /// Accumulators of [`Self::bins`], by channel and value; all zero between calls.
+  accumulators: Box<[[Bin; 256]; 4]>,
+  open: Vec<OpenBin>,
+  /// Rows of the open bins of one channel, or of the right half of a cut.
+  scratch: Vec<CutRow>,
+  /// Moments of the rows up to the current one, for every open bin of that channel.
+  left: Box<[Sums; 256]>,
+  candidates: Vec<Candidate>,
+}
+
+impl Default for SplitSearch {
+  fn default() -> Self {
+    SplitSearch {
+      accumulators: Box::new([[Bin::default(); 256]; 4]),
+      open: Vec::new(),
+      scratch: Vec::new(),
+      left: Box::new([Sums::default(); 256]),
+      candidates: Vec::new(),
+    }
+  }
 }
 
 impl SplitSearch {
-  /// The best Wu split of a box given its rows in packed order: identical to
+  /// Sums the bins of a box.
+  pub(super) fn bins(&mut self, rows: &[CutRow]) -> Bins {
+    let (mut min, mut max) = ([u8::MAX; 4], [0; 4]);
+    for row in rows {
+      let key = row.key.to_be_bytes();
+      for c in 0..4 {
+        min[c] = min[c].min(key[c]);
+        max[c] = max[c].max(key[c]);
+      }
+    }
+    self.bins_within(
+      rows,
+      std::array::from_fn(|c| {
+        (
+          min[c] as usize,
+          (max[c] as usize + 1).saturating_sub(min[c] as usize),
+        )
+      }),
+    )
+  }
+
+  /// [`Self::bins`] with the given `(first, len)` as the ranges, which must cover the rows. A
+  /// channel with at most one value is constant.
+  fn bins_within(&mut self, rows: &[CutRow], ranges: [(usize, usize); 4]) -> Bins {
+    // Alpha is the one channel that is constant in most images.
+    if ranges[3].1 > 1 {
+      accumulate_with_alpha(rows, &mut self.accumulators);
+    } else {
+      accumulate(rows, &mut self.accumulators);
+    }
+    let mut out = Bins::default();
+    out.bins.reserve_exact(ranges.iter().map(|r| r.1).sum());
+    for (c, (first, len)) in ranges.into_iter().enumerate() {
+      if len <= 1 {
+        // Constant, so there is nothing to cut. The bin was filled all the same.
+        self.accumulators[c][first] = Bin::default();
+        out.spans[c].first = first;
+        continue;
+      }
+      let at = out.bins.len();
+      out.spans[c] = Span { first, at, len };
+      for bin in &mut self.accumulators[c][first..first + len] {
+        out.bins.push(std::mem::take(bin));
+      }
+    }
+    out
+  }
+
+  /// The bins of both halves of a box whose bins are `whole`.
+  pub(super) fn split_bins(
+    &mut self,
+    mut whole: Bins,
+    left: &[CutRow],
+    right: &[CutRow],
+  ) -> [Bins; 2] {
+    // Moments this large are rounded, so differences of them are not exact.
+    if whole.total().n > MAX_WEIGHT as f64 {
+      return [self.bins(left), self.bins(right)];
+    }
+    let ranges = whole.spans.map(|span| (span.first, span.len));
+    let left_is_smaller = left.len() <= right.len();
+    let mut part = self.bins_within(if left_is_smaller { left } else { right }, ranges);
+    whole.subtract(&part);
+    whole.trim();
+    part.trim();
+    if left_is_smaller {
+      [part, whole]
+    } else {
+      [whole, part]
+    }
+  }
+
+  /// Cuts the rows of a box in two, keeping their order.
+  pub(super) fn partition(
+    &mut self,
+    mut rows: Vec<CutRow>,
+    split: &BestSplit,
+  ) -> (Vec<CutRow>, Vec<CutRow>) {
+    if self.scratch.len() < rows.len() {
+      self.scratch.resize(rows.len(), rows[0]);
+    }
+    let left = partition(&mut rows, split, &mut self.scratch);
+    let right = self.scratch[..rows.len() - left].to_vec();
+    rows.truncate(left);
+    debug_assert!(!rows.is_empty() && !right.is_empty());
+    (rows, right)
+  }
+
+  /// The best Wu split of a box given its rows in packed order and their bins: identical to
   /// `MCBox::compute_best_split`, `None` included.
-  pub(super) fn best_split(&mut self, rows: &[CutRow]) -> Option<BestSplit> {
+  pub(super) fn best_split(&mut self, rows: &[CutRow], bins: &Bins) -> Option<BestSplit> {
     if rows.len() < 2 {
       return None;
     }
-    match self.screened(rows) {
+    match screened(self, rows, bins) {
       Ok(split) => split,
       Err(Unscreenable) => {
         let entries: Vec<ColorCount> = rows.iter().map(CutRow::entry).collect();
@@ -136,247 +413,239 @@ impl SplitSearch {
       }
     }
   }
+}
 
-  fn screened(&mut self, rows: &[CutRow]) -> Result<Option<BestSplit>, Unscreenable> {
-    let (total, varying) = summarize(rows);
-    if total.n > MAX_WEIGHT as f64 {
-      return Err(Unscreenable);
+#[inline(always)]
+fn accumulate_impl<const CHANNELS: usize>(rows: &[CutRow], bins: &mut [[Bin; 256]; 4]) {
+  for row in rows {
+    let moments = Bin::of(row);
+    for c in 0..CHANNELS {
+      bins[c][channel(row.key, c)].add(&moments);
     }
-    let center = Center {
-      mean: total.s.map(|s| s / total.n),
-      n: total.n,
-    };
-
-    self.chunks.clear();
-    for axis in 0..4 {
-      // An axis is worth scoring only if its row order differs from the packed order axis 0
-      // already covers. It does not when the channel is constant, nor when every more
-      // significant channel is: the cuts are then the same sets, so they can only tie, and
-      // ties go to the lower axis.
-      if axis > 0 && (channel(varying, axis) == 0 || varying >> (32 - 8 * axis) == 0) {
-        continue;
-      }
-      let ordered = if axis == 0 {
-        rows
-      } else {
-        let sorted = &mut self.sorted[axis - 1];
-        sort_by_channel(rows, axis, sorted);
-        sorted
-      };
-      // The last row has no cut after it.
-      let cuts = &ordered[..rows.len() - 1];
-      if channel(varying, 3) == 0 {
-        score_axis_flat_alpha(cuts, axis, &center, &mut self.chunks);
-      } else {
-        score_axis(cuts, axis, &center, &mut self.chunks);
-      }
-    }
-    let max = self.chunks.iter().fold(0.0f64, |m, c| m.max(c.max));
-
-    // Error bound. With `x = S_L - n_L·mean` a score is `|x|² / (n_L·n_R)`. The moments are
-    // exact, so each component of `x` is off by a few roundings of values `<= 255·N`:
-    // `e = 2^-50·255·N` is generous. `|x|²` then has relative error `<= 8·e/|x|` (alpha
-    // weight included), and any cut scoring `max` has `|x|² = max·n_L·n_R >= max·(N-1)`.
-    let e = total.n * 255.0 * f64::EPSILON * 4.0;
-    let tolerance = 8.0 * e / (max * (total.n - 1.0)).sqrt() + 64.0 * f64::EPSILON;
-    // All features equal (`max == 0`) makes it infinite or NaN.
-    if tolerance.is_nan() || tolerance >= 1e-3 {
-      return Err(Unscreenable);
-    }
-    let threshold = max * (1.0 - 4.0 * tolerance);
-
-    // Exact comparison of the survivors in (axis, position) order; strictly greater keeps
-    // the first maximum, i.e. the lower axis, then the lower position.
-    let parent = total.moments();
-    let mut best: Option<BestSplit> = None;
-    for chunk in self.chunks.iter().filter(|c| c.max >= threshold) {
-      let ordered = match chunk.axis {
-        0 => rows,
-        axis => &self.sorted[axis - 1],
-      };
-      let end = (chunk.start + CHUNK).min(rows.len() - 1);
-      let mut left = chunk.before;
-      for (i, row) in ordered[chunk.start..end].iter().enumerate() {
-        left.add(row);
-        if score(&left, &center) < threshold {
-          continue;
-        }
-        let l = left.moments();
-        let r = parent.sub(&l);
-        // merit = A_L/N_L + A_R/N_R = (A_L*N_R + A_R*N_L) / (N_L*N_R)
-        let num = l.term_num() * r.n + r.term_num() * l.n;
-        let den = l.n * r.n;
-        if best.is_none_or(|b| cmp_ratio(num, den, b.red_num, b.red_den).is_gt()) {
-          let pos = chunk.start + i + 1;
-          best = Some(BestSplit {
-            axis: chunk.axis,
-            pos,
-            pivot: ordered[pos].key,
-            // The merit for now; turned into the reduction below.
-            red_num: num,
-            red_den: den,
-          });
-        }
-      }
-    }
-    let merit = best.ok_or(Unscreenable)?;
-    Ok(
-      split_reduction(merit.red_num, merit.red_den, parent.term_num(), parent.n).map(
-        |(red_num, red_den)| BestSplit {
-          red_num,
-          red_den,
-          ..merit
-        },
-      ),
-    )
   }
+}
+
+multiversion! {
+  fn accumulate(rows: &[CutRow], bins: &mut [[Bin; 256]; 4]) = accumulate_impl::<3>;
+}
+multiversion! {
+  fn accumulate_with_alpha(rows: &[CutRow], bins: &mut [[Bin; 256]; 4]) = accumulate_impl::<4>;
 }
 
 /// The float score cannot rank this box's cuts; use the exact search.
 struct Unscreenable;
 
-/// Moments of a whole box, and a packed color whose channel bytes are non-zero exactly where
-/// the box's rows differ.
-fn summarize(rows: &[CutRow]) -> (Prefix, u32) {
-  let mut total = Prefix::default();
-  let (mut and, mut or) = (u32::MAX, 0u32);
-  for row in rows {
-    total.add(row);
-    and &= row.key;
-    or |= row.key;
+/// Candidates are collected before the best score is known. This margin is wider than any
+/// tolerance [`screened`] accepts.
+const PREFILTER: f64 = 0.99;
+
+#[inline(always)]
+fn screened_impl(
+  search: &mut SplitSearch,
+  rows: &[CutRow],
+  bins: &Bins,
+) -> Result<Option<BestSplit>, Unscreenable> {
+  // An axis is worth searching only if it orders the rows differently from the axes before
+  // it. A constant channel orders them by color, like axis 0, and equal cuts tie, which the
+  // lower axis wins. The first channel that varies does the same, and stands for axis 0.
+  let Some(lead) = (0..4).find(|&c| bins.varies(c)) else {
+    return Err(Unscreenable);
+  };
+  let axis_of = |c: usize| if c == lead { 0 } else { c };
+  let total = bins.total();
+  if total.n > MAX_WEIGHT as f64 {
+    return Err(Unscreenable);
   }
-  (total, and ^ or)
+  let center = Center {
+    mean: total.s.map(|s| s / total.n),
+    n: total.n,
+  };
+
+  // The cuts between two bins.
+  let mut max = 0.0f64;
+  search.candidates.clear();
+  search.open.clear();
+  for c in (lead..4).filter(|&c| bins.varies(c)) {
+    let mut left = Sums::default();
+    let mut previous = 0.0;
+    for (value, bin) in bins.channel(c) {
+      if bin.sums.n == 0.0 {
+        continue;
+      }
+      let before = left;
+      left.add(&bin.sums);
+      // There is no cut after the last bin.
+      let score = if left.n < total.n {
+        center.score(&left)
+      } else {
+        0.0
+      };
+      if score > max * PREFILTER {
+        max = max.max(score);
+        let last = if c == lead {
+          // The channels above are constant; below, no key of the bin has more bits set.
+          let shift = 24 - 8 * c as u32;
+          let last = (rows[0].key >> shift & !0xff | value as u32) << shift | ((1 << shift) - 1);
+          CutRow::axis_key(last, 0)
+        } else {
+          (value as u64) << 32 | u32::MAX as u64
+        };
+        search.candidates.push(Candidate {
+          axis: axis_of(c),
+          last,
+          left,
+          score,
+        });
+      }
+      let bound = interior_bound(bin, before.n, score.max(previous), total.n);
+      if bound * bound > max * PREFILTER {
+        search.open.push(OpenBin {
+          channel: c,
+          value,
+          before,
+          bound,
+        });
+      }
+      previous = score;
+    }
+  }
+
+  // Error bound. With `x = S_L - n_L·mean` a score is `|x|² / (n_L·n_R)`. The moments are
+  // exact, so each component of `x` is off by a few roundings of values `<= 255·N`:
+  // `e = 2^-50·255·N` is generous. `|x|²` then has relative error `<= 8·e/|x|` (alpha
+  // weight included), and any cut scoring `max` has `|x|² = max·n_L·n_R >= max·(N-1)`.
+  // In the square root, where `interior_bound` works, that is an absolute error of less than
+  // `tolerance·sqrt(max)` for every score, large or small.
+  let e = total.n * 255.0 * f64::EPSILON * 4.0;
+  let tolerance = 8.0 * e / (max * (total.n - 1.0)).sqrt() + 64.0 * f64::EPSILON;
+  // Equal scores everywhere (`max == 0`) make it infinite or NaN.
+  if tolerance.is_nan() || tolerance >= 1e-3 {
+    return Err(Unscreenable);
+  }
+  let near = 1.0 - 4.0 * tolerance;
+
+  // The cuts inside the open bins. The rows of a bin come in packed order, so each bin's cuts
+  // are visited in order even though the bins are interleaved.
+  let reach = max.sqrt() * near;
+  for c in (lead..4).filter(|&c| bins.varies(c)) {
+    let mut is_open = [false; 256];
+    let (mut first, mut last) = (usize::MAX, 0);
+    for bin in &search.open {
+      if bin.channel == c && bin.bound >= reach {
+        is_open[bin.value] = true;
+        search.left[bin.value] = bin.before;
+        first = first.min(bin.value);
+        last = bin.value;
+      }
+    }
+    if first > last {
+      continue;
+    }
+    // Along the leading channel the open bins are found by bisection.
+    let within = if c == lead {
+      let from = rows.partition_point(|r| channel(r.key, c) < first);
+      let to = rows.partition_point(|r| channel(r.key, c) <= last);
+      &rows[from..to]
+    } else {
+      rows
+    };
+    let selected = select_rows(within, c, &is_open, &mut search.scratch);
+    let axis = axis_of(c);
+    for row in &search.scratch[..selected] {
+      let left = &mut search.left[channel(row.key, c)];
+      left.add(&Bin::of(row).sums);
+      // The cut after a bin's last row is not inside it, but harmless; except that after the
+      // last row of all there is nothing left to cut off, and the score is not a number.
+      let score = center.score(left);
+      if score > max * PREFILTER && left.n < total.n {
+        max = max.max(score);
+        search.candidates.push(Candidate {
+          axis,
+          last: CutRow::axis_key(row.key, axis),
+          left: *left,
+          score,
+        });
+      }
+    }
+  }
+
+  // Exact comparison of the survivors. Ties go to the lower axis, then to the lower position.
+  let parent = total.moments();
+  let mut best: Option<BestSplit> = None;
+  for cut in search.candidates.iter().filter(|c| c.score >= max * near) {
+    let l = cut.left.moments();
+    let r = parent.sub(&l);
+    // merit = A_L/N_L + A_R/N_R = (A_L*N_R + A_R*N_L) / (N_L*N_R)
+    let num = l.term_num() * r.n + r.term_num() * l.n;
+    let den = l.n * r.n;
+    let take = best.is_none_or(|b| match cmp_ratio(num, den, b.red_num, b.red_den) {
+      std::cmp::Ordering::Greater => true,
+      std::cmp::Ordering::Equal => (cut.axis, cut.last) < (b.axis, b.last),
+      std::cmp::Ordering::Less => false,
+    });
+    if take {
+      best = Some(BestSplit {
+        axis: cut.axis,
+        last: cut.last,
+        // The merit for now; turned into the reduction below.
+        red_num: num,
+        red_den: den,
+      });
+    }
+  }
+  let merit = best.ok_or(Unscreenable)?;
+  let reduction = split_reduction(merit.red_num, merit.red_den, parent.term_num(), parent.n);
+  Ok(reduction.map(|(red_num, red_den)| BestSplit {
+    red_num,
+    red_den,
+    ..merit
+  }))
 }
 
-/// Stable counting sort of packed-ordered rows by one channel, i.e. `(channel, packed)` order.
-fn sort_by_channel(rows: &[CutRow], axis: usize, out: &mut Vec<CutRow>) {
-  let mut offsets = [0u32; 256];
-  for row in rows {
-    offsets[channel(row.key, axis)] += 1;
+multiversion! {
+  /// [`SplitSearch::best_split`] without the fallback.
+  fn screened(
+    search: &mut SplitSearch, rows: &[CutRow], bins: &Bins
+  ) -> Result<Option<BestSplit>, Unscreenable> = screened_impl;
+}
+
+/// Moves the rows `split` keeps to the front of `rows` and copies the others to `right`, both
+/// in order. Returns the number of rows kept.
+#[inline(always)]
+fn partition_impl(rows: &mut [CutRow], split: &BestSplit, right: &mut [CutRow]) -> usize {
+  // Every row is written to both sides and only one side advances: which side a row falls on
+  // is close to random, so a branch here would mispredict constantly.
+  let rows = Cell::from_mut(rows).as_slice_of_cells();
+  let right = &mut right[..rows.len()];
+  let mut kept = 0;
+  for (i, row) in rows.iter().enumerate() {
+    let row = row.get();
+    rows[kept].set(row);
+    right[i - kept] = row;
+    kept += split.keeps(&row) as usize;
   }
-  let mut sum = 0;
-  for o in offsets.iter_mut() {
-    sum += std::mem::replace(o, sum);
-  }
-  // Only the length matters: every slot is overwritten below.
+  kept
+}
+
+multiversion! {
+  fn partition(rows: &mut [CutRow], split: &BestSplit, right: &mut [CutRow]) -> usize
+    = partition_impl;
+}
+
+/// Copies the rows whose channel `c` has a value in `is_open` to the front of `out`, in
+/// order, and returns their number. Branch-free, as the outcome is hard to predict.
+#[inline(always)]
+fn select_rows(rows: &[CutRow], c: usize, is_open: &[bool; 256], out: &mut Vec<CutRow>) -> usize {
+  // Only the length matters: whatever is read later has been written below.
   if out.len() < rows.len() {
     out.resize(rows.len(), rows[0]);
   }
+  let mut len = 0;
   for row in rows {
-    let o = &mut offsets[channel(row.key, axis)];
-    out[*o as usize] = *row;
-    *o += 1;
+    out[len] = *row;
+    len += is_open[channel(row.key, c)] as usize;
   }
-}
-
-/// Float score of the cut after `left`: the SSE reduction divided by the box weight.
-#[inline(always)]
-fn score(left: &Prefix, center: &Center) -> f64 {
-  let mut sum = 0.0;
-  for c in 0..4 {
-    let x = left.s[c] - left.n * center.mean[c];
-    let weight = if c == 3 { ALPHA_WEIGHT as f64 } else { 1.0 };
-    sum += weight * (x * x);
-  }
-  sum / (left.n * (center.n - left.n))
-}
-
-/// Largest value of a score chunk. NaN lanes (the padding of a short chunk scores `0/0`)
-/// never compare greater, so they are ignored.
-#[inline(always)]
-fn lane_max(max: [f64; 4]) -> f64 {
-  max.into_iter().fold(0.0, |m, v| if v > m { v } else { m })
-}
-
-#[inline(always)]
-fn score_axis_impl(rows: &[CutRow], axis: usize, center: &Center, chunks: &mut Vec<Chunk>) {
-  let mut left = Prefix::default();
-  for (i, chunk) in rows.chunks(CHUNK).enumerate() {
-    let before = left;
-    let mut prefix = [Prefix::default(); CHUNK];
-    for (p, row) in prefix.iter_mut().zip(chunk) {
-      left.add(row);
-      *p = left;
-    }
-    let mut max = [0.0f64; 4];
-    for group in prefix.as_chunks::<4>().0 {
-      for lane in 0..4 {
-        let s = score(&group[lane], center);
-        max[lane] = if s > max[lane] { s } else { max[lane] };
-      }
-    }
-    chunks.push(Chunk {
-      axis,
-      start: i * CHUNK,
-      before,
-      max: lane_max(max),
-    });
-  }
-}
-
-/// [`score_axis_impl`] for a box whose rows all share one alpha: its alpha term is zero and
-/// the weight is `Σ w·a / a`, so four sums per position are enough.
-#[inline(always)]
-fn score_axis_flat_alpha_impl(
-  rows: &[CutRow],
-  axis: usize,
-  center: &Center,
-  chunks: &mut Vec<Chunk>,
-) {
-  let inv_alpha = 1.0 / rows[0].feature[3] as f64;
-  let mean = center.mean;
-  let mut sum = [0.0f64; 4];
-  for (i, chunk) in rows.chunks(CHUNK).enumerate() {
-    let before = Prefix {
-      s: sum,
-      n: (sum[3] * inv_alpha).round(),
-    };
-    let mut prefix = [[0.0f64; 4]; CHUNK];
-    for (p, row) in prefix.iter_mut().zip(chunk) {
-      for (sum, &feature) in sum.iter_mut().zip(&row.feature) {
-        *sum += feature as f64 * row.weight;
-      }
-      *p = sum;
-    }
-    let mut max = [0.0f64; 4];
-    for group in prefix.as_chunks::<4>().0 {
-      let mut s = [0.0f64; 4];
-      for lane in 0..4 {
-        let [r, g, b, a] = group[lane];
-        let n = a * inv_alpha;
-        let x = r - n * mean[0];
-        let y = g - n * mean[1];
-        let z = b - n * mean[2];
-        s[lane] = (x * x + y * y + z * z) / (n * (center.n - n));
-      }
-      for lane in 0..4 {
-        max[lane] = if s[lane] > max[lane] {
-          s[lane]
-        } else {
-          max[lane]
-        };
-      }
-    }
-    chunks.push(Chunk {
-      axis,
-      start: i * CHUNK,
-      before,
-      max: lane_max(max),
-    });
-  }
-}
-
-multiversion! {
-  /// Scores every cut after a row of `rows` and appends one [`Chunk`] per [`CHUNK`] rows.
-  fn score_axis(rows: &[CutRow], axis: usize, center: &Center, chunks: &mut Vec<Chunk>)
-    = score_axis_impl;
-}
-
-multiversion! {
-  /// [`score_axis`] specialised for a constant alpha.
-  fn score_axis_flat_alpha(
-    rows: &[CutRow], axis: usize, center: &Center, chunks: &mut Vec<Chunk>
-  ) = score_axis_flat_alpha_impl;
+  len
 }
 
 #[cfg(test)]
@@ -384,6 +653,12 @@ mod tests {
   use super::super::Lcg;
   use super::*;
   use crate::quantize_simd::test_override::for_each_level;
+
+  /// Everything that identifies a split: axis, number of rows kept, exact reduction.
+  fn describe(rows: &[CutRow], s: BestSplit) -> (usize, usize, i128, i128) {
+    let kept = rows.iter().filter(|r| s.keeps(r)).count();
+    (s.axis, kept, s.red_num, s.red_den)
+  }
 
   /// The screened search must return the exhaustive integer search's split — cut, axis and
   /// exact merit — on boxes built to tie or nearly tie: few distinct channel values, symmetric
@@ -414,12 +689,65 @@ mod tests {
       let expected = MCBox::compute_best_split(&entries).map(|(split, _)| split);
       searched += usize::from(expected.is_some());
       for_each_level(|level| {
-        let got = SplitSearch::default().best_split(&rows);
-        let key = |s: BestSplit| (s.axis, s.pos, s.pivot, s.red_num, s.red_den);
+        let mut search = SplitSearch::default();
+        let bins = search.bins(&rows);
+        let got = search.best_split(&rows, &bins);
+        let key = |s| describe(&rows, s);
         assert_eq!(got.map(key), expected.map(key), "case {case} {level:?}");
       });
     }
     assert!(searched > 600, "most boxes must be splittable: {searched}");
+  }
+
+  /// Bins derived from the parent's must equal those summed from the rows, through a whole
+  /// tree of cuts: channels become constant on the way down, and boxes shrink to one row.
+  #[test]
+  fn split_bins_match_direct_sums() {
+    fn check(search: &mut SplitSearch, rows: Vec<CutRow>, bins: Bins) -> usize {
+      if rows.len() < 2 {
+        return 1;
+      }
+      let direct = search.bins(&rows);
+      for c in 0..4 {
+        let of = |bins: &Bins| -> Vec<(usize, [f64; 4], f64, f64)> {
+          let bins = bins.channel(c);
+          bins
+            .map(|(value, b)| (value, b.sums.s, b.sums.n, b.square))
+            .collect()
+        };
+        assert_eq!(of(&bins), of(&direct), "channel {c} of {} rows", rows.len());
+      }
+      let empty = |b: &Bin| b.sums.n == 0.0 && b.sums.s == [0.0; 4] && b.square == 0.0;
+      assert!(search.accumulators.iter().flatten().all(empty));
+      let Some(split) = search.best_split(&rows, &bins) else {
+        return 1;
+      };
+      let (left, right) = search.partition(rows, &split);
+      let [a, b] = search.split_bins(bins, &left, &right);
+      check(search, left, a) + check(search, right, b)
+    }
+    let mut lcg = Lcg(0xB145);
+    let mut below = move |n: u64| (lcg.next_u64() >> 16) % n;
+    for levels in [[256; 4], [4, 256, 1, 2], [1, 1, 9, 256], [2, 3, 4, 1]] {
+      let mut entries: Vec<ColorCount> = (0..300)
+        .map(|_| {
+          let [r, g, b, a] = levels.map(|n| (below(n) * 255 / n.max(2)) as u8);
+          ColorCount {
+            color: RGBA8::new(r, g, b, 255 - a),
+            count: 1 + below(1000),
+          }
+        })
+        .collect();
+      entries.sort_by_key(|e| packed(e.color));
+      entries.dedup_by_key(|e| packed(e.color));
+      let rows: Vec<CutRow> = entries.iter().map(CutRow::new).collect();
+      for_each_level(|_| {
+        let mut search = SplitSearch::default();
+        let bins = search.bins(&rows);
+        let boxes = check(&mut search, rows.clone(), bins);
+        assert!(boxes * 2 > rows.len(), "{boxes} boxes of {}", rows.len());
+      });
+    }
   }
 
   /// Boxes the float screen cannot bound get the exact search's answer.
@@ -428,10 +756,14 @@ mod tests {
     let check = |entries: &[ColorCount]| {
       let rows: Vec<CutRow> = entries.iter().map(CutRow::new).collect();
       let mut search = SplitSearch::default();
-      assert!(search.screened(&rows).is_err(), "must not be screened");
-      let key = |s: BestSplit| (s.axis, s.pos, s.pivot, s.red_num, s.red_den);
+      let bins = search.bins(&rows);
+      assert!(
+        screened(&mut search, &rows, &bins).is_err(),
+        "must not be screened"
+      );
+      let key = |s| describe(&rows, s);
       let expected = MCBox::compute_best_split(entries).map(|(split, _)| key(split));
-      assert_eq!(search.best_split(&rows).map(key), expected);
+      assert_eq!(search.best_split(&rows, &bins).map(key), expected);
     };
     // Colors that differ only below the resolution of their premultiplied channels: every
     // cut scores exactly 0, so none is worth making.

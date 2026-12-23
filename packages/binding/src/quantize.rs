@@ -33,7 +33,7 @@ mod cut;
 mod histogram;
 mod index;
 
-use cut::{CutRow, SplitSearch};
+use cut::{Bins, CutRow, SplitSearch};
 use histogram::{ActivityRows, ColorLookup, Histogram, radix_sort_by_high_word};
 use index::{Clusters, EntrySet, NearestGrid, PaletteIndex};
 
@@ -908,18 +908,24 @@ impl Moments {
   }
 }
 
-/// The best variance-minimizing split found for a box: which axis to sort along,
-/// the split position (entries `[..pos]` | `[pos..]` in sorted order), and the
-/// SSE reduction expressed as the exact rational `red_num / red_den`
-/// (`red_den > 0`). `red_num <= 0` means no split reduces SSE.
+/// The best variance-minimizing split found for a box: which axis to sort along, the last
+/// entry in that order to keep on the left, and the SSE reduction expressed as the exact
+/// rational `red_num / red_den` (`red_den > 0`). `red_num <= 0` means no split reduces SSE.
 #[derive(Clone, Copy)]
 struct BestSplit {
   axis: usize,
-  pos: usize,
-  /// `packed` color of the first entry right of the cut (entry `pos` in sorted order).
-  pivot: u32,
+  /// Rows with an [`CutRow::axis_key`] up to this go left. No row need have this very key.
+  last: u64,
   red_num: i128,
   red_den: i128,
+}
+
+impl BestSplit {
+  /// Does `row` go to the left half?
+  #[inline(always)]
+  fn keeps(&self, row: &CutRow) -> bool {
+    CutRow::axis_key(row.key, self.axis) <= self.last
+  }
 }
 
 /// SSE-reduction rational `red_num / red_den` for a candidate split, or `None`
@@ -956,6 +962,8 @@ fn split_reduction(
 struct MCBox {
   /// The box's rows, sorted by packed color.
   rows: Vec<CutRow>,
+  /// Moments of `rows` by channel value; empty once the box cannot be split.
+  bins: Bins,
   /// Cached best split, or `None` if the box has `< 2` entries or no split
   /// reduces SSE.
   best: Option<BestSplit>,
@@ -965,11 +973,16 @@ struct MCBox {
 }
 
 impl MCBox {
-  /// Builds a box from rows in packed order, computing its best Wu split once.
-  fn new(rows: Vec<CutRow>, search: &mut SplitSearch) -> Self {
-    let best = search.best_split(&rows);
+  /// Builds a box from rows in packed order and their bins, computing its best Wu split once.
+  fn new(rows: Vec<CutRow>, bins: Bins, search: &mut SplitSearch) -> Self {
+    let best = search.best_split(&rows, &bins);
     MCBox {
       rows,
+      bins: if best.is_some() {
+        bins
+      } else {
+        Bins::default()
+      },
       best,
       reduction: best.map_or(0.0, |s| s.red_num as f64 / s.red_den as f64),
     }
@@ -981,29 +994,16 @@ impl MCBox {
     self.rows.first().map_or(u32::MAX, |r| r.key)
   }
 
-  /// Splits the rows at `split`, which must be this box's best split. Both halves keep
-  /// the packed order, so neither needs a sort.
-  fn split(mut self, split: &BestSplit, scratch: &mut Vec<CutRow>) -> [Vec<CutRow>; 2] {
-    // The cut keeps the rows that precede the pivot in the axis's `(channel, packed)`
-    // order. Every row is written to both sides and only one side advances: which side a
-    // row falls on is close to random, so a branch here would mispredict constantly.
-    let len = self.rows.len();
-    let pivot = CutRow::axis_key(split.pivot, split.axis);
-    if scratch.len() < len {
-      scratch.resize(len, self.rows[0]);
-    }
-    let (mut left, mut right) = (0, 0);
-    for i in 0..len {
-      let row = self.rows[i];
-      let is_left = CutRow::axis_key(row.key, split.axis) < pivot;
-      self.rows[left] = row;
-      scratch[right] = row;
-      left += usize::from(is_left);
-      right += usize::from(!is_left);
-    }
-    debug_assert_eq!(left, split.pos);
-    self.rows.truncate(left);
-    [self.rows, scratch[..right].to_vec()]
+  /// Cuts the box at `split`, which must be its best split. Both halves keep the packed
+  /// order, so neither needs a sort.
+  fn split(self, split: &BestSplit, search: &mut SplitSearch) -> [MCBox; 2] {
+    let MCBox { rows, bins, .. } = self;
+    let (left, right) = search.partition(rows, split);
+    let [left_bins, right_bins] = search.split_bins(bins, &left, &right);
+    [
+      MCBox::new(left, left_bins, search),
+      MCBox::new(right, right_bins, search),
+    ]
   }
 
   /// Finds the (axis, position) that most reduces total within-box SSE.
@@ -1098,8 +1098,7 @@ impl MCBox {
     Some((
       BestSplit {
         axis,
-        pos,
-        pivot: packed(best_sorted[pos].color),
+        last: CutRow::axis_key(packed(best_sorted[pos - 1].color), axis),
         red_num,
         red_den,
       },
@@ -1280,6 +1279,7 @@ fn median_cut(
     // A single box is never cut, so its best split is never needed.
     let seed = MCBox {
       rows,
+      bins: Bins::default(),
       best: None,
       reduction: 0.0,
     };
@@ -1290,8 +1290,8 @@ fn median_cut(
     };
   }
   let mut search = SplitSearch::default();
-  let mut scratch = Vec::new();
-  let mut boxes: Vec<MCBox> = vec![MCBox::new(rows, &mut search)];
+  let bins = search.bins(&rows);
+  let mut boxes: Vec<MCBox> = vec![MCBox::new(rows, bins, &mut search)];
 
   while boxes.len() < max_colors {
     // Pick the box whose best split reduces SSE the most (largest red_num/red_den).
@@ -1331,9 +1331,8 @@ fn median_cut(
       break; // every box is unsplittable; nothing left to do.
     };
 
-    let [left, right] = boxes.swap_remove(idx).split(&split, &mut scratch);
-    boxes.push(MCBox::new(left, &mut search));
-    boxes.push(MCBox::new(right, &mut search));
+    let halves = boxes.swap_remove(idx).split(&split, &mut search);
+    boxes.extend(halves);
   }
 
   boxes
