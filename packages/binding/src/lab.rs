@@ -5,9 +5,9 @@
 //! The quantizer's palette-selection pipeline is integer-only by design so its output is
 //! byte-identical across x86 / arm / wasm. Perceptual palette distance must preserve that
 //! property. The forward map is pure `f32` linear algebra plus a deterministic
-//! cube root ([`cbrt_deterministic`] — pure IEEE-754 `+`/`*`/`/` Newton iteration,
-//! no libm call, since `f32::cbrt` is not guaranteed correctly rounded on every
-//! target's libm), and the Q14 quantization absorbs any sub-ulp residue — so the
+//! cube root ([`cbrt_unit`] — a table seed and one correction step, pure IEEE-754
+//! `+`/`-`/`*`, no libm call, since `f32::cbrt` is not guaranteed correctly rounded on
+//! every target's libm), and the Q14 quantization absorbs any sub-ulp residue — so the
 //! stored components are bit-identical across platforms, and every comparison
 //! derived from them is exact integer math. The published Oklab matrices (B. Ottosson, "A perceptual color space
 //! for image processing", updated 2021-01-25) are applied verbatim in `f32`.
@@ -15,7 +15,7 @@
 //! # Fixed-point scheme
 //! - sRGB -> linear: the shared `SRGB_TO_LINEAR: [u32; 256]` Q16 table (the same table the
 //!   dither's linear-light path uses — one notion of "linear" everywhere).
-//! - linear sRGB -> Oklab: the published M1 matrix, [`cbrt_deterministic`] on each
+//! - linear sRGB -> Oklab: the published M1 matrix, [`cbrt_unit`] on each
 //!   LMS response, then the published M2 matrix — `f32` except the cbrt's `f64` core.
 //! - output `OkLab` quantizes each component to a **Q14** triple (stored as `i32`):
 //!   `Lq = round(L * 16383)`, `aq = round((a + 0.5) * 16383)`, `bq = round((b + 0.5) * 16383)`.
@@ -34,8 +34,6 @@
 //! 4-wide SSE4.1 / 4-wide simd128 lanes, ~2× the f64 lane throughput, at a quantization
 //! step still ~1.6× finer on the lightness axis than the CIELAB ×100 grid (0..=10000) this
 //! pipeline started on.
-
-use std::sync::OnceLock;
 
 /// An Oklab color quantized to a fixed **Q14** triple (stored as `i32`).
 ///
@@ -64,8 +62,8 @@ const OKLAB_QMAX: i64 = 16383;
 /// Compile-time proof that a squared Q14 Oklab distance ALWAYS fits an `i32` lane:
 /// stored components are clamped to `0..=16383`, so for ANY two stored triples
 /// `|Δ| ≤ 16383` and `de ≤ 3·16383² = 805_208_067 < i32::MAX` — unconditionally, no
-/// gamut-bound argument needed. This is what licenses the `i32` SIMD lanes in
-/// `quantize_simd` (4-wide NEON / 8-wide AVX2 / 4-wide SSE4.1 / 4-wide simd128).
+/// gamut-bound argument needed. This is what licenses the 32-bit SIMD lanes in
+/// `quantize/index.rs`.
 /// (`oklab_dist_sq` still returns `i64`: the scalar reference keeps the wider type so
 /// callers accumulating `de·wa` products stay far from any edge.)
 const _: () = assert!(
@@ -87,7 +85,7 @@ const CHROMA_BIAS: f32 = 0.5;
 /// `max_oklab_dist_sq_is_gamut_diameter`; if the Oklab conversion ever drifts, that test fails.
 ///
 /// At Q14 this is `16383²` — comfortably INSIDE `i32::MAX`, which is why the
-/// opaque-scan SIMD kernels run in `i32` lanes (see the `const _` assert on
+/// palette searches of `quantize/index.rs` run in `i32` lanes (see the `const _` assert on
 /// [`OKLAB_QMAX`]).
 pub(crate) const MAX_OKLAB_DIST_SQ: i64 = 268_402_689;
 
@@ -119,90 +117,105 @@ pub(crate) const SRGB_TO_LINEAR: [u32; 256] = [
   58737, 59287, 59840, 60396, 60955, 61517, 62082, 62650, 63221, 63795, 64372, 64952, 65535,
 ];
 
-/// sRGB 8-bit -> linear light as `f32` in `[0.0, 1.0]`, read from the SAME
+/// [`SRGB_TO_LINEAR`] divided by 65535, as `f32`. Const-evaluated: IEEE-754 division is
+/// exact-by-specification, so the bits equal a runtime divide on every target.
+static SRGB_TO_LINEAR_F: [f32; 256] = {
+  let mut out = [0.0f32; 256];
+  let mut i = 0;
+  while i < 256 {
+    out[i] = SRGB_TO_LINEAR[i] as f32 / 65535.0;
+    i += 1;
+  }
+  out
+};
+
+/// sRGB 8-bit -> linear light as `f32` in `[0.0, 1.0]`, derived from the SAME
 /// [`SRGB_TO_LINEAR`] Q16 table the dither path uses, so the Oklab conversion's
 /// notion of "linear light" is bit-consistent with error diffusion. Deterministic:
-/// a table lookup and one IEEE-754 `f32` divide — no `powf`.
-#[inline]
+/// a plain table lookup — no `powf`.
+#[inline(always)]
 pub(crate) fn srgb_to_linear_f(c: u8) -> f32 {
-  SRGB_TO_LINEAR[c as usize] as f32 / 65535.0
+  SRGB_TO_LINEAR_F[c as usize]
 }
 
 /// Nearest-code inverse of [`srgb_to_linear_f`]: the 8-bit sRGB code whose linear
 /// value is closest to `lin` (clamped to `[0,1]`). Deterministic — `lin` is
-/// quantized to the Q16 scale of [`SRGB_TO_LINEAR`] and a binary search over that
-/// strictly-increasing table selects the closest code with integer comparisons
-/// (the only float ops are a multiply + round-to-nearest, which are IEEE-754
-/// deterministic; no `powf`, no platform-dependent branch on a float result).
+/// quantized to the Q16 scale of [`SRGB_TO_LINEAR`] and the closest code is then an
+/// integer lookup (the only float ops are a multiply + round-to-nearest, which are
+/// IEEE-754 deterministic; no `powf`, no platform-dependent branch on a float result).
 ///
 /// Exact LEFT INVERSE at the table points: `linear_to_srgb8(srgb_to_linear_f(c))
 /// == c` for every `c` (pinned by `linear_srgb_roundtrip_is_exact`), so a flat /
 /// zero-error pixel re-encodes to its original code and dither-free regions stay
 /// byte-identical to a plain sRGB remap.
 ///
-/// # Lookup table
-///
-/// `q` is closed and tiny (`[0, 65535]`), so the nearest-code search is tabulated in
-/// [`LINEAR_TO_SRGB8_LUT`]: `q` is computed exactly as the pre-LUT body did (same
-/// clamp/multiply/round and the same saturating `as` cast — NaN still maps to `q == 0`,
-/// `±inf` clamps to the endpoints), then one table load returns what the search returned.
-/// `LUT[q] == linear_to_srgb8_lookup(q)` BY CONSTRUCTION (the fill calls the preserved
-/// body, tie-break included), so outputs are byte-identical for every `lin`; the
-/// `OnceLock` init race cannot change the contents. 64 KiB of heap, built once.
-#[inline]
+/// The dither runs these same three steps, on whole pixels and keeping the clamped value.
+#[inline(always)]
 pub(crate) fn linear_to_srgb8(lin: f32) -> u8 {
-  // Quantize the linear value to the table's Q16 units (0..=65535) — identical to the
-  // pre-LUT body.
-  let q = (lin.clamp(0.0, 1.0) * 65535.0).round() as i64;
-  LINEAR_TO_SRGB8_LUT.get_or_init(build_linear_to_srgb8_lut)[q as usize]
+  linear_q16_to_srgb8(round_non_negative(clamp_unit(lin) * 65535.0) as u32)
 }
 
-/// Lazily-built exact inverse table for [`linear_to_srgb8`] indexed by the quantized linear
-/// value `q ∈ [0, 65535]` — 64 KiB of heap, built once per process. Filled by the exact
-/// search below, so identical by construction; the `OnceLock` init race cannot change the
-/// contents.
-static LINEAR_TO_SRGB8_LUT: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
+/// `v` clamped to `[0, 1]`; NaN becomes 0.
+#[inline(always)]
+pub(crate) fn clamp_unit(v: f32) -> f32 {
+  let v = if v > 0.0 { v } else { 0.0 };
+  if v < 1.0 { v } else { 1.0 }
+}
 
-/// Fills [`LINEAR_TO_SRGB8_LUT`] by calling the preserved binary-search body for every
-/// reachable `q`. Heap-allocated via `Vec` so the table is never a stack temporary.
-#[cold]
-fn build_linear_to_srgb8_lut() -> Box<[u8; 65536]> {
-  let mut t = vec![0u8; 65536];
-  for (q, e) in t.iter_mut().enumerate() {
-    *e = linear_to_srgb8_lookup(q as i64);
+/// `v.round() as i32` for `0 <= v < 2^23`, without the libm call `f32::round` lowers to on
+/// targets that lack a rounding instruction (baseline x86-64). Ties round away from zero
+/// exactly as `round` does. The result for any other `v` (NaN included) is unspecified.
+#[inline(always)]
+pub(crate) fn round_non_negative(v: f32) -> i32 {
+  // Adding 2^23 leaves no fraction bits, so the low bits of the sum are `v` rounded half to
+  // even; the remainder is exact and is `0.5` only for a tie that went down. Unlike an `as`
+  // cast this has no saturation or NaN handling and vectorizes on every target.
+  const INTEGERS: f32 = (1 << 23) as f32;
+  let shifted = v + INTEGERS;
+  let even = shifted.to_bits().wrapping_sub(INTEGERS.to_bits()) as i32;
+  even + (v - (shifted - INTEGERS) >= 0.5) as i32
+}
+
+/// Width of one [`SRGB8_BUCKETS`] cell in Q16 linear units. The code thresholds are at
+/// least 18 units apart, so a 16-wide cell never holds more than one of them.
+const SRGB8_BUCKET_SHIFT: u32 = 4;
+
+/// `SRGB8_THRESHOLDS[c]` is the first Q16 linear value whose nearest code is `c + 1`: the
+/// midpoint between neighbouring [`SRGB_TO_LINEAR`] entries, rounded up, so a value exactly
+/// half-way resolves to the HIGHER code. The last entry is unreachable (`> 65535`).
+static SRGB8_THRESHOLDS: [u32; 256] = {
+  let mut out = [u32::MAX; 256];
+  let mut c = 0;
+  while c < 255 {
+    out[c] = (SRGB_TO_LINEAR[c] + SRGB_TO_LINEAR[c + 1]).div_ceil(2);
+    c += 1;
   }
-  t.into_boxed_slice().try_into().expect("vec len == 65536")
-}
+  out
+};
 
-/// The pre-LUT body of [`linear_to_srgb8`], unchanged: nearest-code binary search over
-/// [`SRGB_TO_LINEAR`] for a quantized linear value `q` (table units, 0..=65535). Now used to
-/// FILL [`LINEAR_TO_SRGB8_LUT`] and as the test reference.
-fn linear_to_srgb8_lookup(q: i64) -> u8 {
-  // First code whose linear value is >= q (table is strictly increasing).
-  let mut lo = 0usize;
-  let mut hi = 255usize;
-  while lo < hi {
-    let mid = (lo + hi) / 2;
-    if (SRGB_TO_LINEAR[mid] as i64) < q {
-      lo = mid + 1;
-    } else {
-      hi = mid;
+/// Nearest code of the FIRST value of every `1 << SRGB8_BUCKET_SHIFT` wide cell.
+static SRGB8_BUCKETS: [u8; 65536 >> SRGB8_BUCKET_SHIFT] = {
+  let mut out = [0u8; 65536 >> SRGB8_BUCKET_SHIFT];
+  let mut c = 0;
+  let mut i = 0;
+  while i < out.len() {
+    while (i as u32) << SRGB8_BUCKET_SHIFT >= SRGB8_THRESHOLDS[c] {
+      c += 1;
     }
+    out[i] = c as u8;
+    i += 1;
   }
-  // The nearest code is `lo` (first >= q) or `lo - 1` (last < q); pick by |Δ|.
-  let hi_code = lo;
-  let lo_code = lo.saturating_sub(1);
-  let d_hi = (SRGB_TO_LINEAR[hi_code] as i64 - q).abs();
-  let d_lo = (q - SRGB_TO_LINEAR[lo_code] as i64).abs();
-  // Strictly-closer wins; on a TIE the HIGHER code wins (the `else` branch). This is
-  // deterministic, and makes the exact table point win on the round trip (there
-  // `d_hi == 0 < d_lo`, so `hi_code` is returned and `linear_to_srgb8` is an exact
-  // left-inverse of the table at every code).
-  if d_lo < d_hi {
-    lo_code as u8
-  } else {
-    hi_code as u8
-  }
+  out
+};
+
+/// Nearest sRGB code of a Q16 linear value `q` (`0..=65535`, same units as
+/// [`SRGB_TO_LINEAR`]): the cell's first code, plus one when `q` is past the single
+/// threshold the cell can contain. 5 KiB of tables, so the dither loop keeps them in L1.
+#[inline(always)]
+pub(crate) fn linear_q16_to_srgb8(q: u32) -> u8 {
+  let code = SRGB8_BUCKETS[(q >> SRGB8_BUCKET_SHIFT) as usize & (SRGB8_BUCKETS.len() - 1)];
+  // Code 255 has threshold `u32::MAX`, so this never wraps.
+  code + (q >= SRGB8_THRESHOLDS[code as usize]) as u8
 }
 
 /// Deterministic cube root in pure IEEE-754 `f64` arithmetic — bit-identical on
@@ -216,8 +229,10 @@ fn linear_to_srgb8_lookup(q: i64) -> u8 {
 /// with no `mul + add` pair, so no FMA contraction can alter the result.
 /// Determinism is what matters (not correct rounding): a fixed iteration count
 /// makes even a last-ulp oscillation cycle reproduce identically everywhere.
-#[inline]
-fn cbrt_deterministic(x: f64) -> f64 {
+///
+/// This is the REFERENCE root: it seeds [`INV_CBRT_CHORDS`] at compile time and the
+/// tests check [`cbrt_unit`], the form the conversion runs, against it.
+const fn cbrt_deterministic(x: f64) -> f64 {
   if x == 0.0 {
     return x; // preserves -0.0
   }
@@ -229,15 +244,63 @@ fn cbrt_deterministic(x: f64) -> f64 {
   // normal floor ~2.2e-308), so the hack applies to every reachable input.
   let mut y = f64::from_bits(ax.to_bits() / 3 + 0x2AA0_0000_0000_0000);
   // Newton: y ← (2y + x/y²)/3, written without a fusible mul+add pair.
-  for _ in 0..8 {
+  let mut i = 0;
+  while i < 8 {
     let t = ax / (y * y);
     y = (y + y + t) / 3.0;
+    i += 1;
   }
-  if x < 0.0 {
-    -y
-  } else {
-    y
+  if x < 0.0 { -y } else { y }
+}
+
+/// Chords per octave (as a power of two) in [`INV_CBRT_CHORDS`].
+const INV_CBRT_BITS: u32 = 5;
+/// Octaves covered: `[2^-16, 1)`. The smallest non-zero LMS response is pure blue 1,
+/// `0.0514 · 20/65535 ≈ 1.57e-5 > 2^-16`.
+const INV_CBRT_OCTAVES: u32 = 16;
+const INV_CBRT_SHIFT: u32 = f32::MANTISSA_DIGITS - 1 - INV_CBRT_BITS;
+/// `f32::to_bits(2^-16) >> INV_CBRT_SHIFT`: the table index of the first chord.
+const INV_CBRT_BASE: u32 = (127 - INV_CBRT_OCTAVES) << INV_CBRT_BITS;
+const INV_CBRT_LEN: usize = (INV_CBRT_OCTAVES << INV_CBRT_BITS) as usize;
+
+/// Piecewise-linear `x^(-1/3)`: `[c, s]` of the chord `c + s·x` over each `1/32` octave,
+/// lowered by half its midpoint error so the residual is balanced. Relative error < 2e-5.
+static INV_CBRT_CHORDS: [[f32; 2]; INV_CBRT_LEN] = {
+  let mut out = [[0.0f32; 2]; INV_CBRT_LEN];
+  let mut i = 0;
+  while i < INV_CBRT_LEN {
+    let x0 = f32::from_bits((i as u32 + INV_CBRT_BASE) << INV_CBRT_SHIFT) as f64;
+    let x1 = f32::from_bits((i as u32 + INV_CBRT_BASE + 1) << INV_CBRT_SHIFT) as f64;
+    let xm = 0.5 * (x0 + x1);
+    let y0 = 1.0 / cbrt_deterministic(x0);
+    let slope = (1.0 / cbrt_deterministic(x1) - y0) / (x1 - x0);
+    let c = y0 - slope * x0;
+    let err = (c + slope * xm) - 1.0 / cbrt_deterministic(xm);
+    out[i] = [(c - 0.5 * err) as f32, slope as f32];
+    i += 1;
   }
+  out
+};
+
+/// Cube root of an LMS response: `x == 0` or `2^-16 <= x <= ~1`. Division-free.
+///
+/// `r ≈ x^(-1/3)` comes from [`INV_CBRT_CHORDS`]; one third-order step in `f64`
+/// (`h = 1 - x·r³`, `r ← r·(1 + h/3 + 2h²/9)`) cuts its error `e` to `~5·e³ < 1e-13`, and
+/// `x·r²` is the root. That is far inside an `f32` ulp, so the rounded result can differ
+/// from the reference only when the true root is within ~1e-13 of an `f32` rounding
+/// boundary. What the conversion actually relies on is checked exhaustively:
+/// `rgb_to_oklab_matches_reference_*` compares the final Q14 triples.
+#[inline(always)]
+fn cbrt_unit(x: f32) -> f32 {
+  let i = (x.to_bits() >> INV_CBRT_SHIFT)
+    .clamp(INV_CBRT_BASE, INV_CBRT_BASE + INV_CBRT_LEN as u32 - 1)
+    - INV_CBRT_BASE;
+  let [c, s] = INV_CBRT_CHORDS[i as usize];
+  let r = (c + s * x) as f64;
+  let x = x as f64;
+  let h = 1.0 - x * (r * r * r);
+  let r = r + r * (h * (1.0 / 3.0 + h * (2.0 / 9.0)));
+  (x * (r * r)) as f32
 }
 
 /// Convert an 8-bit sRGB color to the quantized Oklab triple.
@@ -248,7 +311,7 @@ fn cbrt_deterministic(x: f64) -> f64 {
 /// ```text
 /// (lr, lg, lb) = SRGB_TO_LINEAR[..] / 65535          # table-exact linear light
 /// (l, m, s)  = M1 · (lr, lg, lb)                     # approximate cone responses
-/// (l', m', s') = (cbrt(l), cbrt(m), cbrt(s))         # deterministic cbrt, NOT powf/libm
+/// (l', m', s') = (cbrt(l), cbrt(m), cbrt(s))         # cbrt_unit, NOT powf/libm
 /// (L, a, b)  = M2 · (l', m', s')
 /// ```
 ///
@@ -266,6 +329,7 @@ fn cbrt_deterministic(x: f64) -> f64 {
 ///       [1.9779984951, -2.4285922050, 0.4505937099],
 ///       [0.0259040371, 0.7827717662, -0.8086757660]]
 /// ```
+#[inline(always)]
 pub(crate) fn rgb_to_oklab(r: u8, g: u8, b: u8) -> OkLab {
   let lr = srgb_to_linear_f(r);
   let lg = srgb_to_linear_f(g);
@@ -277,27 +341,26 @@ pub(crate) fn rgb_to_oklab(r: u8, g: u8, b: u8) -> OkLab {
   let s = 0.0883024619f32 * lr + 0.2817188376f32 * lg + 0.6299787005f32 * lb;
 
   // Perceptual nonlinearity: deterministic cube root (never powf, never the
-  // platform libm — see `cbrt_deterministic`).
-  let l_ = cbrt_deterministic(l as f64) as f32;
-  let m_ = cbrt_deterministic(m as f64) as f32;
-  let s_ = cbrt_deterministic(s as f64) as f32;
+  // platform libm — see `cbrt_unit`).
+  lms_to_oklab(cbrt_unit(l), cbrt_unit(m), cbrt_unit(s))
+}
 
+/// M2 and the Q14 quantization of [`rgb_to_oklab`]: cube-rooted LMS -> stored triple.
+#[inline(always)]
+fn lms_to_oklab(l_: f32, m_: f32, s_: f32) -> OkLab {
   // M2: LMS' -> Oklab (published constants, f32).
   let big_l = 0.2104542553f32 * l_ + 0.7936177850f32 * m_ - 0.0040720468f32 * s_;
   let a = 1.9779984951f32 * l_ - 2.4285922050f32 * m_ + 0.4505937099f32 * s_;
   let bb = 0.0259040371f32 * l_ + 0.7827717662f32 * m_ - 0.8086757660f32 * s_;
 
-  // Quantize to the Q14 triple. `round` on an f32 is IEEE-exact; the clamp keeps
-  // last-ulp float residue at the gamut boundary (e.g. white's L landing on
-  // 1.0000001) from escaping the `0..=16383` range.
+  // Quantize to the Q14 triple. The clamp keeps last-ulp float residue at the gamut
+  // boundary (e.g. white's L landing on 1.0000001) from escaping the `0..=16383`
+  // range; it runs before the rounding, which is equivalent (both bounds are integers).
+  let quantize = |v: f32| round_non_negative((v * OKLAB_SCALE).clamp(0.0, OKLAB_SCALE));
   OkLab {
-    l: (big_l * OKLAB_SCALE).round().clamp(0.0, OKLAB_SCALE) as i32,
-    a: ((a + CHROMA_BIAS) * OKLAB_SCALE)
-      .round()
-      .clamp(0.0, OKLAB_SCALE) as i32,
-    b: ((bb + CHROMA_BIAS) * OKLAB_SCALE)
-      .round()
-      .clamp(0.0, OKLAB_SCALE) as i32,
+    l: quantize(big_l),
+    a: quantize(a + CHROMA_BIAS),
+    b: quantize(bb + CHROMA_BIAS),
   }
 }
 
@@ -656,7 +719,7 @@ mod tests {
     assert_eq!(max, MAX_OKLAB_DIST_SQ, "corner-pair maximum drifted");
     // And the whole reason this matters: at Q14 the squared distance — over the
     // WHOLE `0..=16383` component domain, not just the gamut — fits i32, which is
-    // what the `i32`-lane opaque-scan SIMD kernels rely on.
+    // what the `i32`-lane palette searches of `quantize/index.rs` rely on.
     assert!(3 * 16383i64 * 16383 <= i32::MAX as i64);
     assert!(MAX_OKLAB_DIST_SQ <= i32::MAX as i64);
   }
@@ -735,19 +798,102 @@ mod tests {
     );
   }
 
-  /// Byte-identity guard for the `linear_to_srgb8` LUT: the table must equal the preserved
-  /// binary-search body at EVERY reachable `q` (all 65536 of them), plus a dense float sweep
-  /// and edge values so the q-quantization + indexing path is covered end to end.
+  /// Reference for [`linear_q16_to_srgb8`]: nearest-code binary search over
+  /// [`SRGB_TO_LINEAR`] for a quantized linear value `q` (table units, 0..=65535).
+  fn linear_to_srgb8_lookup(q: i64) -> u8 {
+    // First code whose linear value is >= q (table is strictly increasing).
+    let hi = SRGB_TO_LINEAR.partition_point(|&v| (v as i64) < q).min(255);
+    let lo = hi.saturating_sub(1);
+    // Strictly-closer wins; on a TIE the HIGHER code wins.
+    if q - (SRGB_TO_LINEAR[lo] as i64) < SRGB_TO_LINEAR[hi] as i64 - q {
+      lo as u8
+    } else {
+      hi as u8
+    }
+  }
+
+  /// The bucket table relies on every `1 << SRGB8_BUCKET_SHIFT` wide cell containing at
+  /// most one code threshold.
+  #[test]
+  fn srgb8_thresholds_are_sparser_than_buckets() {
+    for w in SRGB8_THRESHOLDS[..255].windows(2) {
+      assert!(w[1] - w[0] >= 1 << SRGB8_BUCKET_SHIFT, "{w:?}");
+    }
+  }
+
+  /// `round_non_negative` is `f32::round` on its documented domain, half-way cases and their
+  /// neighbours included.
+  #[test]
+  fn round_non_negative_matches_round() {
+    for n in 0..70_000u32 {
+      let half = n as f32 + 0.5;
+      for v in [n as f32, half.next_down(), half, half.next_up()] {
+        assert_eq!(round_non_negative(v), v.round() as i32, "{v:?}");
+      }
+    }
+  }
+
+  /// Reference for [`rgb_to_oklab`]: the same construction with the Newton-iterated
+  /// [`cbrt_deterministic`] and plain `round`.
+  fn rgb_to_oklab_reference(r: u8, g: u8, b: u8) -> OkLab {
+    let lin = |c: u8| SRGB_TO_LINEAR[c as usize] as f32 / 65535.0;
+    let (lr, lg, lb) = (lin(r), lin(g), lin(b));
+    let l = 0.4122214708f32 * lr + 0.5363325363f32 * lg + 0.0514459929f32 * lb;
+    let m = 0.2119034982f32 * lr + 0.6806995451f32 * lg + 0.1073969566f32 * lb;
+    let s = 0.0883024619f32 * lr + 0.2817188376f32 * lg + 0.6299787005f32 * lb;
+    let l_ = cbrt_deterministic(l as f64) as f32;
+    let m_ = cbrt_deterministic(m as f64) as f32;
+    let s_ = cbrt_deterministic(s as f64) as f32;
+    let big_l = 0.2104542553f32 * l_ + 0.7936177850f32 * m_ - 0.0040720468f32 * s_;
+    let a = 1.9779984951f32 * l_ - 2.4285922050f32 * m_ + 0.4505937099f32 * s_;
+    let bb = 0.0259040371f32 * l_ + 0.7827717662f32 * m_ - 0.8086757660f32 * s_;
+    let q = |v: f32| (v * OKLAB_SCALE).round().clamp(0.0, OKLAB_SCALE) as i32;
+    OkLab {
+      l: q(big_l),
+      a: q(a + CHROMA_BIAS),
+      b: q(bb + CHROMA_BIAS),
+    }
+  }
+
+  fn assert_oklab_matches_reference(step: usize) {
+    for i in (0..1usize << 24).step_by(step) {
+      let (r, g, b) = ((i >> 16) as u8, (i >> 8) as u8, i as u8);
+      assert_eq!(
+        rgb_to_oklab(r, g, b),
+        rgb_to_oklab_reference(r, g, b),
+        "({r},{g},{b})"
+      );
+    }
+  }
+
+  /// The table-seeded cube root yields the reference Q14 triple. A prime stride keeps the
+  /// debug-build run short while touching every value of every channel.
+  #[test]
+  fn rgb_to_oklab_matches_reference_strided() {
+    assert_oklab_matches_reference(97);
+  }
+
+  /// The same check over all 2^24 colors. Run it after touching the conversion:
+  /// `cargo test --release -p napi_rs_image --lib -- --ignored rgb_to_oklab`.
+  #[test]
+  #[ignore = "exhaustive: run in release after changing the conversion"]
+  fn rgb_to_oklab_matches_reference_exhaustive() {
+    assert_oklab_matches_reference(1);
+  }
+
+  /// Byte-identity guard for the `linear_to_srgb8` tables: they must equal the
+  /// binary-search reference at EVERY reachable `q` (all 65536 of them), plus a dense float
+  /// sweep and edge values so the q-quantization + indexing path is covered end to end.
   #[test]
   fn linear_to_srgb8_lut_matches_lookup() {
-    // Reference: the same q-quantization as `linear_to_srgb8`, routed to the preserved
-    // pre-LUT search body instead of the table.
+    // Reference: the same q-quantization as `linear_to_srgb8`, routed to the search
+    // instead of the tables.
     let reference = |lin: f32| -> u8 {
       let q = (lin.clamp(0.0, 1.0) * 65535.0).round() as i64;
       linear_to_srgb8_lookup(q)
     };
     // Every reachable q: `lin = q/65535` re-quantizes to exactly `q` (f32 relative error
-    // ~1e-7 « 0.5/65535), so this indexes LUT[q] and compares it to the search.
+    // ~1e-7 « 0.5/65535), so this looks up q and compares it to the search.
     for q in 0..=65535i64 {
       assert_eq!(
         linear_to_srgb8(q as f32 / 65535.0),

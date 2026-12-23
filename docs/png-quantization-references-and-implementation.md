@@ -46,7 +46,7 @@ equivalently `cargo tree -i imagequant` resolves nothing. (Don't cite `Cargo.loc
 git-ignored here, so it isn't part of the repo.) Scope note: the binding crate has ~17
 direct deps (`libavif`, `resvg`, `fast_image_resize`, `mozjpeg-sys`, `napi`, …) for its
 *other* image formats — the **quantizer** touches none of them. The quantizer's algorithm
-modules (`quantize.rs` / `lab.rs` / `quantize_simd.rs`) depend only on `rgb` + std; the PNG
+modules (`quantize.rs` and its submodules / `lab.rs` / `quantize_simd.rs`) depend only on `rgb` + std; the PNG
 entry path (`png.rs`) adds `image` (decode), `lodepng` (PLTE+tRNS encode), and `oxipng`
 (recompress) — none copyleft. (The only `imagequant`/`pngquant` strings in the source are
 the public function name `pngQuantize` and a comment noting the *prior* imagequant path was
@@ -259,6 +259,11 @@ remap_dither: Floyd-Steinberg 7/3/5/1, SERPENTINE (even rows L→R, odd R→L)
 
 ## 5. The SIMD chapter (PR #211) — speed with zero byte change
 
+> **Superseded by §11.** The hand-written kernels described here (and the AVX-512 pair of
+> §10f) were removed in the 2026-12 pass: exhaustive scans gave way to searches that skip
+> most of the palette, written once in portable Rust and compiled per instruction set. The
+> contract, and the SIGILL trap below, still apply.
+
 The hottest loop is the per-pixel **nearest-palette argmin**. It was accelerated with
 runtime-detected SIMD under a contract:
 
@@ -364,8 +369,11 @@ aarch64 (local Apple Silicon, NEON vs pre-SIMD):
 - **Golden pins:** exact integer Lab triples (`golden_exact_integer_outputs`), index-vector
   pins, `max_delta_e76_sq_is_gamut_diameter`, `icbrt_is_floor_cube_root` — fail if any
   platform's integer math diverges.
-- **Equivalence:** `opaque_fast_path_equals_general`, `kernel_matches_scalar_<isa>`,
-  `neon_matches_scalar_end_to_end`.
+- **Equivalence:** every fast structure is compared with a plain reference kept in the test
+  module — `histogram_matches_reference`, `screened_split_matches_exact_search`,
+  `batch_assignment_matches_exhaustive_scan`, `cluster_moments_match_direct_sums`,
+  `grid_matches_exhaustive_scan`, `dither_matches_reference` — and the whole pipeline is
+  compared across instruction sets by `every_simd_level_produces_the_same_output`.
 - **Determinism:** run1 == run2 SHA; cross-arch byte-identity follows from the integer-exact
   metric/argmin **plus** deterministic IEEE-754 in the dither (no `powf`/FMA/fast-math, fixed
   serpentine scan).
@@ -574,3 +582,72 @@ variance, so every PR read as a regression ("Different runtime environments
 detected"). CI switched back to `simulation` — Valgrind's synthesized CPUID
 makes kernel dispatch machine-independent, and instruction counts stay
 comparable baseline-vs-PR.
+
+---
+
+## 11. The 2026-12 algorithmic pass — byte-identical, 8x to 22x fewer instructions
+
+The profile of the previous state was dominated by work that did not depend on the answer:
+every query scanned the whole palette, every histogram pass hashed every pixel again, and
+the Wu split did 256-bit arithmetic for every candidate plane. This pass changes the
+algorithms and keeps every output byte.
+
+### 11a. What replaced what
+
+| Stage | Before | Now |
+|---|---|---|
+| Histogram (`quantize/histogram.rs`) | two hash maps (counts, importance), then a sort | one open-addressing table filled in one pass, radix-sorted; the table then maps pixels to entries |
+| Median cut (`quantize/cut.rs`) | per-axis sort and exact 256-bit comparison for every split plane | moments summed per channel value, the larger half of a cut derived from its parent; an `f64` bound rules out most values without visiting their colors; exact arithmetic only for planes the screen cannot separate |
+| K-means, split-merge, merge-down (`quantize/index.rs`) | exhaustive scan per color per pass | colors grouped into Oklab cubes; each cube is scanned against only the entries that can win somewhere in it, and a color is looked at again only if a palette entry that changed could affect it |
+| Dither | exhaustive scan per pixel | the same cube lists built on first use, behind a small direct-mapped cache of `want` colors |
+| Lab conversion (`lab.rs`) | iterative `f64` cube roots; 64 KB linear-to-sRGB table | cube root from a small chord table plus one correction step; a 4 KB table with one threshold check |
+| Quality, retry, merge-down | dithered every intermediate palette | palettes are fitted and scored first; only the winner is dithered |
+
+### 11b. Why the output cannot change
+
+- **Candidate lists are conservative.** An entry is dropped from a cube only if another
+  entry is at least as good at every point of the cube, by an integer bound. The scan over
+  the rest compares `(distance, index)`, so the lowest index still wins ties.
+- **Unchanged entries keep their colors.** Between two k-means passes a color can only change
+  cluster if its own entry changed or a changed entry is now nearer, so only those are
+  compared. If its own entry changed, or the palette size did, it is searched afresh.
+- **The split screen only rejects.** A plane is skipped only when its `f64` score, or an upper
+  bound of it, is below the best by more than the accumulated rounding error; everything
+  else, and any box where the bound is not trustworthy, goes through the exact comparison.
+  The upper bound (`interior_bound`) says that a plane between two colors sharing a channel
+  value cannot beat the planes on either side by more than the variance among those colors
+  allows.
+- **Error diffusion is still serial** and performs the same IEEE-754 operations in the same
+  order; only the integer search inside it changed.
+
+### 11c. One source, several instruction sets
+
+`quantize_simd.rs` no longer contains intrinsics. `multiversion!` compiles a portable
+`#[inline(always)]` body once per x86-64 level (baseline, SSE4.1, AVX2) and picks one at run
+time; aarch64 and wasm compile it once with NEON or `simd128`. There is nothing to keep in
+sync by hand. Two rules for editing those bodies: helpers must be `#[inline(always)]`
+functions (a closure or an out-of-line helper is compiled without the caller's features),
+and lane reductions should go through memory, since LLVM tends to split or transpose the ones
+held in locals. `IMAGE_QUANTIZE_SCALAR=1` still forces the baseline level.
+
+### 11d. Measured (1024x681 photo, x86-64 with AVX2)
+
+Instructions counted by Callgrind for one `quantize_rgba` call, decode and process start-up
+subtracted; wall time is the best of 7 on 4 vCPUs.
+
+```
+                     before      now    ratio     before     now   ratio
+default              8532 M    627 M    13.6x     640 ms    78 ms   8.2x
+default_merge_down  12310 M    848 M    14.5x    1068 ms   100 ms  10.6x
+max_quality_75       7032 M    598 M    11.8x     510 ms    85 ms   6.0x
+colors/16            4325 M    536 M     8.1x     416 ms    73 ms   5.7x
+colors/64            5740 M    565 M    10.2x     482 ms    75 ms   6.4x
+colors/256           8349 M    628 M    13.3x     613 ms    75 ms   8.2x
+no_dither/256        7804 M    429 M    18.2x     522 ms    52 ms  10.0x
+translucent sprite  18564 M    842 M    22.0x     817 ms   100 ms   8.1x
+```
+
+Wall time gains less than the instruction count because the old code spread more of its work
+over threads; what remains is mostly the serial dither. Tiny palettes on translucent images
+gain least (3 colors on a 16 Mpx sprite: no change), since scanning 3 entries was already
+cheap. For `pngQuantize` as a whole, the final oxipng pass is now the larger part.

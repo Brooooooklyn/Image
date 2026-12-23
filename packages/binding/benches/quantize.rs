@@ -37,6 +37,24 @@ fn decode_fixture() -> (Vec<RGBA8>, usize, usize) {
   (img.into_raw().as_rgba().to_vec(), w, h)
 }
 
+/// The fixture cut out like a sprite: an opaque disc whose edge fades out over a wide ring,
+/// fully transparent around it. Translucent pixels and palette entries take the general
+/// (alpha-aware) search and dither paths, which the opaque photo never reaches.
+fn cut_out(pixels: &[RGBA8], w: usize, h: usize) -> Vec<RGBA8> {
+  let (cx, cy) = (w as i64 / 2, h as i64 / 2);
+  let (outer, inner) = (cy * cy, cy * cy / 3);
+  pixels
+    .iter()
+    .enumerate()
+    .map(|(i, &p)| {
+      let (dx, dy) = ((i % w) as i64 - cx, (i / w) as i64 - cy);
+      let d = dx * dx + dy * dy;
+      let a = (255 * (outer - d) / (outer - inner)).clamp(0, 255);
+      RGBA8 { a: a as u8, ..p }
+    })
+    .collect()
+}
+
 /// A single-pass config with the retry gate disabled (`min_quality = 0`), so the
 /// run is exactly one quantization at `max_colors` — isolating palette size as
 /// the only variable across the sweep.
@@ -100,8 +118,14 @@ fn bench_quantize(c: &mut Criterion) {
     });
   }
 
+  // The no-arg default on an image with soft transparency.
+  let sprite = cut_out(px, w, h);
+  group.bench_function("translucent", |b| {
+    b.iter(|| black_box(quantize_rgba(black_box(&sprite), w, h, &default_cfg)))
+  });
+
   // Same 256-color palette with dithering off — the delta versus `colors/256`
-  // isolates the Floyd-Steinberg diffusion cost.
+  // isolates the error-diffusion cost.
   let no_dither_cfg = single_pass(256, false);
   group.bench_function("no_dither/256", |b| {
     b.iter(|| black_box(quantize_rgba(black_box(px), w, h, &no_dither_cfg)))

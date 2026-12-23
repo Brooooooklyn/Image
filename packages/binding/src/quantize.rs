@@ -10,6 +10,13 @@
 //! It depends only on [`rgb::RGBA8`] (already a direct dependency) and the
 //! standard library. There are intentionally **no** `napi` types here so the
 //! algorithm stays pure, testable, and `wasm`-safe.
+//!
+//! The algorithm is defined here in terms of exact, exhaustive operations; the submodules
+//! make those operations cheap without changing a single result:
+//!
+//! * `histogram`: distinct colors, populations and importance weights in one pass;
+//! * `cut`: the Wu split search, screened in floating point, decided in integers;
+//! * `index`: nearest-palette-entry search that skips entries which provably cannot win.
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -17,10 +24,18 @@ use std::hash::BuildHasherDefault;
 use rgb::RGBA8;
 
 use crate::lab::{
-  MAX_OKLAB_DIST_SQ, OkLab, linear_to_srgb8, oklab_dist_sq, oklab_to_rgb8, rgb_to_oklab,
-  srgb_to_linear_f,
+  MAX_OKLAB_DIST_SQ, OkLab, clamp_unit, linear_q16_to_srgb8, oklab_dist_sq, oklab_to_rgb8,
+  rgb_to_oklab, round_non_negative, srgb_to_linear_f,
 };
-use crate::quantize_simd::{self, OpaqueKernel};
+use crate::quantize_simd;
+
+mod cut;
+mod histogram;
+mod index;
+
+use cut::{Bins, CutRow, SplitSearch};
+use histogram::{ActivityRows, ColorLookup, Histogram, radix_sort_by_high_word};
+use index::{Clusters, EntrySet, NearestGrid, PaletteIndex};
 
 /// Hard upper bound on an 8-bit indexed palette.
 const MAX_PALETTE: usize = 256;
@@ -70,7 +85,7 @@ const ALPHA_WEIGHT_LAB: i64 = 4000;
 /// 8000 gives the combined weight ~10× headroom. It is NOT bounded above by any pinned
 /// test because the penalty is applied ONLY
 /// at the two remap sites (`remap_nearest`, `remap_dither`) plus `quality_score`'s argmin
-/// (which must select the entry the remaps emit) — clustering, `kmeans_objective`,
+/// (which must select the entry the remaps emit) — clustering, its objective,
 /// the D² reseed, and the Wu split pass `guard_src_alpha = 0` and so
 /// are byte-identical. Being one-sided and PROPORTIONAL, small dimming stays negligible
 /// (e.g. `a=8 → a=3`: `8000·25 = 2.0e5 ≪` a typical `pdist` gap), so legitimate
@@ -84,9 +99,6 @@ const DIM_WEIGHT: i64 = 2 * ALPHA_WEIGHT_LAB;
 /// to DISABLE the guard). Flat-additive integer term — no `wa/510` discount, so a dim
 /// entry cannot soften its own penalty. Overflow-safe: `≤ DIM_WEIGHT · 255² ≈ 5.2e8`,
 /// and `pdist_oklab + dim_penalty ≤ ~1.6e9 ≪ i64::MAX`.
-/// Test-only: production callers go through `quantize_simd::general_argmin`, which
-/// reproduces this term (and `vanish_penalty`) in f64 lanes — see quantize_simd.rs.
-#[cfg(test)]
 #[inline]
 fn dim_penalty(src_a: u8, entry_a: u8) -> i64 {
   if src_a > 0 && entry_a < src_a {
@@ -201,8 +213,6 @@ const _: () = {
 /// stay byte-identical. It is also a literal no-op on a fully-opaque image: nothing is dimmer than an
 /// `a == 255` source, the term is `0`, and the bundled-photo bytes are preserved. Overflow-safe:
 /// `≤ VANISH_WEIGHT · 255³ ≈ 1.16e8`, and `pdist_oklab + dim_penalty + vanish_penalty ≲ 1.71e9 ≪ i64::MAX`.
-/// Test-only: production callers go through `quantize_simd::general_argmin` — see `dim_penalty`.
-#[cfg(test)]
 #[inline]
 fn vanish_penalty(guard_src_alpha: u8, entry_a: u8) -> i64 {
   if guard_src_alpha > entry_a {
@@ -331,7 +341,7 @@ fn dist2(p: RGBA8, q: RGBA8) -> i64 {
 ///
 /// This is the CANONICAL, by-value reference form of the perceptual metric. The
 /// production hot paths (assignment in [`nearest_oklab`] and thus
-/// `remap_nearest`/`remap_dither`'s index selection, [`kmeans_objective`], and the
+/// `remap_nearest`/`remap_dither`'s index selection, [`Clusters::objective`], and the
 /// k-means++ D² reseed) call the cached [`pdist_oklab`] form to avoid recomputing
 /// `rgb_to_oklab` per query — `pdist_oklab` must stay byte-identical to this. NOT used
 /// by `quality_score`, the dither residual/activity thresholds, or the Wu split —
@@ -344,7 +354,7 @@ fn dist2(p: RGBA8, q: RGBA8) -> i64 {
 /// [`MAX_OKLAB_DIST_SQ`] = 268_402_689); `de * wa` ≤ `8.05e8 * 510 ≈ 4.1e11`, far
 /// inside `i64`.
 /// The alpha term is `255² · 4000 ≈ 2.6e8`. So `pdist ≤ ~1.07e9` (the `de * wa /
-/// 510` divide keeps the color term ≤ ~8.05e8). See [`kmeans_objective`] for the
+/// 510` divide keeps the color term ≤ ~8.05e8). See [`Clusters`] for the
 /// `u128` accumulator bound that this metric requires.
 #[cfg(test)]
 #[inline]
@@ -382,100 +392,6 @@ fn palette_oklabs(palette: &[RGBA8]) -> Vec<OkLab> {
     .collect()
 }
 
-/// Structure-of-Arrays palette OkLab cache for the hot nearest-palette scan.
-///
-/// Built ONCE where the palette is fixed across many queries (remap, k-means
-/// assignment/objective). It carries two views of the same data:
-///
-/// * `labs` (AoS) + `alpha` feed the COLD general path: a translucent query or a
-///   palette with a reserved transparent slot still goes through the unchanged
-///   [`nearest_oklab`] (full `pdist_oklab` + dim/vanish penalties). Reusing `nearest_oklab`
-///   verbatim keeps that rare path byte-identical with zero logic duplication.
-/// * `l` / `a` / `b` (SoA `i32`) feed the HOT opaque fast path: contiguous component
-///   arrays a SIMD kernel can vector-load. See [`crate::quantize_simd`].
-///
-/// `all_opaque` is set when every entry has `alpha == 255`. Combined with an opaque
-/// query (`qa == 255`), the perceptual distance collapses to plain squared Oklab
-/// distance (`dl²+da²+db²` — `wa/510 == 1`, alpha term 0, both penalties 0), which
-/// is exactly what the opaque kernel computes; proven equal to [`nearest_oklab`] by the
-/// test `opaque_fast_path_equals_general`.
-struct PaletteOkLabSoa {
-  labs: Vec<OkLab>,
-  l: Vec<i32>,
-  a: Vec<i32>,
-  b: Vec<i32>,
-  alpha: Vec<u8>,
-  all_opaque: bool,
-}
-
-impl PaletteOkLabSoa {
-  /// Builds the cache from a palette. `labs` matches [`palette_oklabs`] exactly.
-  fn from_palette(palette: &[RGBA8]) -> Self {
-    let labs: Vec<OkLab> = palette
-      .iter()
-      .map(|p| rgb_to_oklab(p.r, p.g, p.b))
-      .collect();
-    let l = labs.iter().map(|x| x.l).collect();
-    let a = labs.iter().map(|x| x.a).collect();
-    let b = labs.iter().map(|x| x.b).collect();
-    let alpha: Vec<u8> = palette.iter().map(|p| p.a).collect();
-    let all_opaque = alpha.iter().all(|&av| av == 255);
-    Self {
-      labs,
-      l,
-      a,
-      b,
-      alpha,
-      all_opaque,
-    }
-  }
-
-  /// Index of the nearest palette entry to `qoklab`/`qa` under the perceptual metric.
-  ///
-  /// Fast path (opaque palette + opaque query): the SIMD/scalar `opaque_argmin` of
-  /// `dl²+da²+db²`, byte-identical to the general path. Otherwise the unchanged
-  /// [`nearest_oklab`] (cold; translucent / transparent-slot cases). `skip_transparent`
-  /// and `guard` matter only on the general path — on the fast path the palette has no
-  /// transparent slot and the dim/vanish penalties are identically zero.
-  #[inline]
-  fn nearest(
-    &self,
-    kernel: OpaqueKernel,
-    qoklab: OkLab,
-    qa: u8,
-    skip_transparent: bool,
-    guard: u8,
-  ) -> usize {
-    if self.all_opaque && qa == 255 {
-      quantize_simd::opaque_argmin(
-        kernel,
-        &self.l,
-        &self.a,
-        &self.b,
-        [qoklab.l, qoklab.a, qoklab.b],
-      )
-    } else {
-      // Translucent / transparent-slot scan: `general_argmin` reproduces
-      // `nearest_oklab` bit-for-bit (exact-integer semantics in f64 lanes — see
-      // quantize_simd.rs), including skip_transparent, the dim/vanish
-      // penalties, lowest-index ties, and the tier-2 all-transparent fallback.
-      quantize_simd::general_argmin(
-        kernel,
-        &self.l,
-        &self.a,
-        &self.b,
-        &self.alpha,
-        qoklab.l,
-        qoklab.a,
-        qoklab.b,
-        qa,
-        skip_transparent,
-        guard,
-      )
-    }
-  }
-}
-
 /// A distinct color and how many source pixels carry it.
 ///
 /// `count` is `u64` (not `u32`): a single color can cover the entire image, so
@@ -495,15 +411,12 @@ fn packed(c: RGBA8) -> u32 {
 }
 
 /// Tiny no-dependency hasher for the internal, order-free lookup maps
-/// ([`build_histogram`], the remap `cache`/`lut`s, `true_counts`).
+/// (`true_counts`).
 ///
 /// SipHash (the `HashMap` default) is DoS-resistant but needlessly slow for the
 /// small fixed-width keys used here (`RGBA8`, `u32`). These maps are NEVER
-/// iterated into output: every consumer either probes by key (`cache`, `lut`,
-/// `true_counts`) or re-sorts the collected entries (`packed` /
-/// [`alpha_first_key`]) before they can influence output bytes, so ANY
-/// deterministic hasher yields byte-identical results — iteration order is
-/// unobservable by construction.
+/// iterated: consumers only probe by key, so ANY deterministic hasher yields
+/// byte-identical results — iteration order is unobservable by construction.
 ///
 /// Construction: a multiply-xorshift accumulator — each word folds in as
 /// `state = (state ^ word) · PHI64` and `finish` applies the full MurmurHash3
@@ -610,12 +523,12 @@ fn alpha_first_key(c: RGBA8) -> u32 {
 /// `256 >> bits` evenly-spaced retained levels (e.g. `bits == 4` → 16 levels at
 /// 0,16,…,240; `bits == 7` → 2 levels at 0,128). A previous centered-rounding
 /// variant produced an off-by-one bucket count (an extra level clamped at 255).
-#[inline]
+#[cfg(test)]
 fn posterize_channel(v: u8, bits: u8) -> u8 {
   (v >> bits) << bits
 }
 
-#[inline]
+#[cfg(test)]
 fn posterize(c: RGBA8, bits: u8) -> RGBA8 {
   if bits == 0 {
     return c;
@@ -634,7 +547,7 @@ fn posterize(c: RGBA8, bits: u8) -> RGBA8 {
 /// (`a == 0`) collapse to one exact transparent color: their RGB is a
 /// "don't care" matte that must not pollute the palette or bleed into visible
 /// pixels. Everything else is posterized normally.
-#[inline]
+#[cfg(test)]
 fn canonical_key(c: RGBA8, bits: u8) -> RGBA8 {
   if c.a == 0 {
     RGBA8 {
@@ -659,10 +572,9 @@ fn canonical_key(c: RGBA8, bits: u8) -> RGBA8 {
 // case of the same code — serial and parallel can never diverge.
 //
 // BYTE-IDENTITY UNDER ANY T: every cross-thread reduction merged here is
-// integer-associative (counts, channel sums, error sums, AND-flags) or a pure
-// function of (key, palette) — e.g. a per-key argmin memo returns the same
-// value whichever shard computes it. Integer add/min/AND are associative AND
-// commutative, so the merged value cannot depend on how the range was cut.
+// integer addition (counts, weights) or a concatenation of values that are a pure
+// function of the pixel. Integer addition is associative AND commutative, so the
+// merged value cannot depend on how the range was cut.
 // THAT is why no fixed T is pinned anywhere: the output is T-invariant by
 // construction and `num_cpus` is free to vary by host. (Each call site
 // documents why its own reduction qualifies.)
@@ -677,16 +589,11 @@ fn canonical_key(c: RGBA8, bits: u8) -> RGBA8 {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_SHARDS: usize = 8;
 
-/// Pixel-count floor for engaging the threaded paths in [`build_histogram`],
-/// [`remap_nearest`], and [`quality_score`]. Below ~256k px the spawn+join
-/// cost of scoped threads outweighs the sharded work. The threshold can never
-/// change output bytes: serial is the T == 1 case of the same shard body.
-const PAR_MIN_PIXELS: usize = 1 << 18;
-
-/// Distinct-color (entry) count floor for the k-means stages: the D×K
-/// assignment scan and the per-entry OkLab build are only worth sharding when
-/// the histogram itself is large.
-const PAR_MIN_ENTRIES: usize = 1 << 16;
+/// Pixel-count floor for engaging the threaded paths in [`Histogram::build`] and
+/// [`remap_nearest`]. Below it, spawning threads and merging one color table per shard
+/// costs more than the sharded work. The threshold can never change output bytes: serial
+/// is the T == 1 case of the same shard body.
+const PAR_MIN_PIXELS: usize = 1 << 20;
 
 /// Number of shards for a stage processing `work` items, or 1 to stay serial
 /// (small inputs, single-CPU hosts, and always on wasm32). Capped at
@@ -804,153 +711,6 @@ where
     .collect()
 }
 
-/// Scatter variant of [`shard_reduce`]: `body` writes each shard's output into
-/// a DISJOINT mutable slice (the same contiguous split), so no merge is needed
-/// at all — the filled buffer equals the serial fill for any shard count as
-/// long as `body` is a pure function of its input slice.
-#[cfg(not(target_arch = "wasm32"))]
-fn shard_scatter<I, O, F>(input: &[I], out: &mut [O], shards: usize, body: F)
-where
-  I: Sync,
-  O: Send,
-  F: Fn(&[I], &mut [O]) + Sync,
-{
-  debug_assert_eq!(input.len(), out.len());
-  let bounds = shard_bounds(input.len(), shards);
-  if bounds.len() <= 1 {
-    body(input, out);
-    return;
-  }
-  let body = &body;
-  // `rest` reborrows `out`, so `out` itself is usable again after the scope
-  // for the (rare) spawn-failure recovery loop.
-  let mut rest: &mut [O] = out;
-  let failed = std::thread::scope(|scope| {
-    let mut handles = Vec::with_capacity(bounds.len());
-    let mut failed = Vec::new();
-    for &(s, e) in &bounds {
-      // Split off this shard's disjoint output slice; bounds are contiguous
-      // and cover `0..len`, so the walk hands out the whole buffer exactly once.
-      let (head, tail) = rest.split_at_mut(e - s);
-      rest = tail;
-      let in_c = &input[s..e];
-      match std::thread::Builder::new().spawn_scoped(scope, move || body(in_c, head)) {
-        Ok(h) => handles.push(h),
-        Err(_) => failed.push((s, e)),
-      }
-    }
-    // Join every worker before rethrowing the first (shard-order) panic —
-    // same reason as `shard_reduce`: a `body` panic mirrors the serial path,
-    // and a clean join-all keeps scope auto-join from panicking mid-unwind.
-    let mut first_err = None;
-    for h in handles {
-      match h.join() {
-        Ok(()) => {}
-        Err(payload) => {
-          if first_err.is_none() {
-            first_err = Some(payload);
-          }
-        }
-      }
-    }
-    if let Some(payload) = first_err {
-      std::panic::resume_unwind(payload);
-    }
-    failed
-  });
-  for (s, e) in failed {
-    // Spawn was refused: fill that shard's range inline — pure body, same bytes.
-    body(&input[s..e], &mut out[s..e]);
-  }
-}
-
-/// wasm32 counterpart of [`shard_scatter`]: the whole range in one call.
-#[cfg(target_arch = "wasm32")]
-fn shard_scatter<I, O, F>(input: &[I], out: &mut [O], _shards: usize, body: F)
-where
-  F: Fn(&[I], &mut [O]),
-{
-  debug_assert_eq!(input.len(), out.len());
-  body(input, out);
-}
-
-/// Two-output variant of [`shard_scatter`], for per-element maps that produce
-/// a pair of aligned arrays in one pass (the `entry_oklabs`/`entry_alphas`
-/// build). Same disjointness and T-invariance argument.
-#[cfg(not(target_arch = "wasm32"))]
-fn shard_scatter2<I, O1, O2, F>(
-  input: &[I],
-  out1: &mut [O1],
-  out2: &mut [O2],
-  shards: usize,
-  body: F,
-) where
-  I: Sync,
-  O1: Send,
-  O2: Send,
-  F: Fn(&[I], &mut [O1], &mut [O2]) + Sync,
-{
-  debug_assert_eq!(input.len(), out1.len());
-  debug_assert_eq!(input.len(), out2.len());
-  let bounds = shard_bounds(input.len(), shards);
-  if bounds.len() <= 1 {
-    body(input, out1, out2);
-    return;
-  }
-  let body = &body;
-  let mut rest1: &mut [O1] = out1;
-  let mut rest2: &mut [O2] = out2;
-  let failed = std::thread::scope(|scope| {
-    let mut handles = Vec::with_capacity(bounds.len());
-    let mut failed = Vec::new();
-    for &(s, e) in &bounds {
-      let (h1, t1) = rest1.split_at_mut(e - s);
-      let (h2, t2) = rest2.split_at_mut(e - s);
-      rest1 = t1;
-      rest2 = t2;
-      let in_c = &input[s..e];
-      match std::thread::Builder::new().spawn_scoped(scope, move || body(in_c, h1, h2)) {
-        Ok(h) => handles.push(h),
-        Err(_) => failed.push((s, e)),
-      }
-    }
-    let mut first_err = None;
-    for h in handles {
-      match h.join() {
-        Ok(()) => {}
-        Err(payload) => {
-          if first_err.is_none() {
-            first_err = Some(payload);
-          }
-        }
-      }
-    }
-    if let Some(payload) = first_err {
-      std::panic::resume_unwind(payload);
-    }
-    failed
-  });
-  for (s, e) in failed {
-    body(&input[s..e], &mut out1[s..e], &mut out2[s..e]);
-  }
-}
-
-/// wasm32 counterpart of [`shard_scatter2`].
-#[cfg(target_arch = "wasm32")]
-fn shard_scatter2<I, O1, O2, F>(
-  input: &[I],
-  out1: &mut [O1],
-  out2: &mut [O2],
-  _shards: usize,
-  body: F,
-) where
-  F: Fn(&[I], &mut [O1], &mut [O2]),
-{
-  debug_assert_eq!(input.len(), out1.len());
-  debug_assert_eq!(input.len(), out2.len());
-  body(input, out1, out2);
-}
-
 /// Test-only shard-count override, mirroring `quantize_simd::test_override`:
 /// lets a test pin T on a small input to prove output bytes are T-invariant.
 #[cfg(test)]
@@ -978,40 +738,6 @@ mod shard_override {
     OVERRIDE.with(|c| c.set(Some(n)));
     f()
   }
-}
-
-/// Builds the distinct-color histogram (post-posterization).
-///
-/// The per-color count is `u64`: a single color may cover every pixel, so its
-/// population can exceed `u32::MAX` (a >4.3-gigapixel single-color image would
-/// wrap a `u32` counter — silently in release, with a panic in debug — making
-/// the dominant color near-zero-weight before the cap/split guards can act).
-fn build_histogram(px: &[RGBA8], bits: u8) -> FastMap<RGBA8, u64> {
-  // Sharded: each shard accumulates its own histogram over a contiguous pixel
-  // range, then the shard maps merge in shard order via `count += count`.
-  // Integer addition is associative and commutative, so the merged map has
-  // identical CONTENT for ANY shard count — and content is all that matters,
-  // because this map's iteration order is never observed downstream (every
-  // consumer probes by key or re-sorts; see [`FastMap`]). With T == 1 the
-  // single partial IS the serial histogram — same body, same bytes.
-  let shards = shard_count(px.len(), PAR_MIN_PIXELS);
-  let partials = shard_reduce(px.len(), shards, |s, e| {
-    let mut m: FastMap<RGBA8, u64> = FastMap::default();
-    for &p in &px[s..e] {
-      let key = canonical_key(p, bits);
-      *m.entry(key).or_insert(0) += 1;
-    }
-    m
-  });
-  let mut it = partials.into_iter();
-  // The first shard's map becomes the base (T == 1: no merge pass at all).
-  let mut hist = it.next().unwrap_or_default();
-  for m in it {
-    for (k, v) in m {
-      *hist.entry(k).or_insert(0) += v;
-    }
-  }
-  hist
 }
 
 /// Nominal FULL importance weight: a pixel with zero local activity counts as
@@ -1047,56 +773,12 @@ const IMPORTANCE_MID_ACT: i64 = DITHER_EDGE_ACT as i64;
 /// This is the published pngquant-style histogram importance weighting:
 /// palette slots should serve smooth regions, where banding is visible, over
 /// noisy/edge pixels, where the eye can't resolve quantization error.
-#[inline]
+///
+/// Test-only: `histogram::importance_weights` evaluates it a row at a time.
+#[cfg(test)]
 fn importance_weight(act: i64) -> u64 {
   ((IMPORTANCE_FULL * IMPORTANCE_MID_ACT + (IMPORTANCE_FULL / 8) * act)
     / (IMPORTANCE_MID_ACT + act)) as u64
-}
-
-/// Builds the per-color IMPORTANCE weight map (canonical key -> Σ w_i over the
-/// color's pixels) used to weight the clustering histogram.
-///
-/// For every VISIBLE source pixel (`a > 0`) this adds its
-/// [`importance_weight`] — a pure function of its posterized color's local
-/// [`source_activity`] — under the pixel's canonical key. Fully-transparent
-/// pixels accumulate nothing: their colors never enter the (visible-only)
-/// clustering entries, so their weight is never read. Sharded like
-/// [`build_histogram`]: per-shard maps merged in shard order by integer add —
-/// identical contents for ANY shard count.
-fn build_importance(px: &[RGBA8], width: usize, height: usize, bits: u8) -> FastMap<RGBA8, u64> {
-  // `source_activity` indexes `px[y*width + x]`, so dims must match the buffer
-  // exactly — the same invariant `remap_dither` already relies on. If a caller
-  // ever broke it, returning an empty map is the safe degradation: every entry
-  // then floors to weight 1 (the `.max(1)` in `quantize_rgba`), never a panic.
-  if px.len() != width * height {
-    debug_assert!(false, "px.len() must equal width*height");
-    return FastMap::default();
-  }
-  let shards = shard_count(px.len(), PAR_MIN_PIXELS);
-  let partials = shard_reduce(px.len(), shards, |s, e| {
-    let mut m: FastMap<RGBA8, u64> = FastMap::default();
-    for i in s..e {
-      let p = px[i];
-      if p.a == 0 {
-        continue;
-      }
-      // For a visible pixel `canonical_key` IS `posterize` — the same value the
-      // activity helper wants as `here` — so one call serves both purposes.
-      let key = canonical_key(p, bits);
-      let act = source_activity(px, width, height, i % width, i / width, key, bits);
-      // w_i ∈ (32, 256]; the sum stays < 256·2^32 < 2^41 for any real image.
-      *m.entry(key).or_insert(0) += importance_weight(act);
-    }
-    m
-  });
-  let mut it = partials.into_iter();
-  let mut wsum = it.next().unwrap_or_default();
-  for m in it {
-    for (k, v) in m {
-      *wsum.entry(k).or_insert(0) += v;
-    }
-  }
-  wsum
 }
 
 /// Unsigned 128×128 → 256-bit product, returned as `(hi, lo)` limbs.
@@ -1226,16 +908,24 @@ impl Moments {
   }
 }
 
-/// The best variance-minimizing split found for a box: which axis to sort along,
-/// the split position (entries `[..pos]` | `[pos..]` in sorted order), and the
-/// SSE reduction expressed as the exact rational `red_num / red_den`
-/// (`red_den > 0`). `red_num <= 0` means no split reduces SSE.
+/// The best variance-minimizing split found for a box: which axis to sort along, the last
+/// entry in that order to keep on the left, and the SSE reduction expressed as the exact
+/// rational `red_num / red_den` (`red_den > 0`). `red_num <= 0` means no split reduces SSE.
 #[derive(Clone, Copy)]
 struct BestSplit {
   axis: usize,
-  pos: usize,
+  /// Rows with an [`CutRow::axis_key`] up to this go left. No row need have this very key.
+  last: u64,
   red_num: i128,
   red_den: i128,
+}
+
+impl BestSplit {
+  /// Does `row` go to the left half?
+  #[inline(always)]
+  fn keeps(&self, row: &CutRow) -> bool {
+    CutRow::axis_key(row.key, self.axis) <= self.last
+  }
 }
 
 /// SSE-reduction rational `red_num / red_den` for a candidate split, or `None`
@@ -1270,39 +960,50 @@ fn split_reduction(
 /// Wu split so the box-selection loop is `O(boxes)` per step instead of
 /// re-scanning every box.
 struct MCBox {
-  entries: Vec<ColorCount>,
-  /// Smallest `packed` color in the box; a deterministic, box-unique tie-break
-  /// for selecting which box to split next (boxes are disjoint entry sets).
-  pmin: u32,
+  /// The box's rows, sorted by packed color.
+  rows: Vec<CutRow>,
+  /// Moments of `rows` by channel value; empty once the box cannot be split.
+  bins: Bins,
   /// Cached best split, or `None` if the box has `< 2` entries or no split
   /// reduces SSE.
   best: Option<BestSplit>,
-  /// `entries` in the winning axis's `(channel, packed)` order — the exact
-  /// order `compute_best_split` had sorted into when that axis took the global
-  /// lead. Lets `median_cut` cut at `pos` WITHOUT re-sorting `entries` (the
-  /// comparator is a total order — `packed` breaks every tie — so this is the
-  /// identical sequence a re-sort would produce). Empty iff `best` is `None`.
-  order: Vec<ColorCount>,
+  /// `best`'s SSE reduction as a float (`0` without a split), accurate to a few
+  /// ulps: settles every box comparison that is not a near-tie.
+  reduction: f64,
 }
 
 impl MCBox {
-  /// Builds a box from entries, computing its `pmin` and best Wu split once.
-  fn new(entries: Vec<ColorCount>) -> Self {
-    let pmin = entries
-      .iter()
-      .map(|e| packed(e.color))
-      .min()
-      .unwrap_or(u32::MAX);
-    let (best, order) = match Self::compute_best_split(&entries) {
-      Some((split, order)) => (Some(split), order),
-      None => (None, Vec::new()),
-    };
+  /// Builds a box from rows in packed order and their bins, computing its best Wu split once.
+  fn new(rows: Vec<CutRow>, bins: Bins, search: &mut SplitSearch) -> Self {
+    let best = search.best_split(&rows, &bins);
     MCBox {
-      entries,
-      pmin,
+      rows,
+      bins: if best.is_some() {
+        bins
+      } else {
+        Bins::default()
+      },
       best,
-      order,
+      reduction: best.map_or(0.0, |s| s.red_num as f64 / s.red_den as f64),
     }
+  }
+
+  /// Smallest `packed` color in the box; a deterministic, box-unique tie-break
+  /// for selecting which box to split next (boxes are disjoint entry sets).
+  fn pmin(&self) -> u32 {
+    self.rows.first().map_or(u32::MAX, |r| r.key)
+  }
+
+  /// Cuts the box at `split`, which must be its best split. Both halves keep the packed
+  /// order, so neither needs a sort.
+  fn split(self, split: &BestSplit, search: &mut SplitSearch) -> [MCBox; 2] {
+    let MCBox { rows, bins, .. } = self;
+    let (left, right) = search.partition(rows, split);
+    let [left_bins, right_bins] = search.split_bins(bins, &left, &right);
+    [
+      MCBox::new(left, left_bins, search),
+      MCBox::new(right, right_bins, search),
+    ]
   }
 
   /// Finds the (axis, position) that most reduces total within-box SSE.
@@ -1322,6 +1023,10 @@ impl MCBox {
   /// maximum — a strictly-greater update keeps the first), then the global best
   /// updates only on a strictly-greater merit, so a merit tie keeps the earlier
   /// axis — the same lower-axis-then-lower-position order as before.
+  ///
+  /// This is the exhaustive, all-integer search. [`SplitSearch::best_split`] returns the
+  /// same split after scoring most positions in `f64` only, and falls back to this one for
+  /// the boxes it cannot rank.
   fn compute_best_split(entries: &[ColorCount]) -> Option<(BestSplit, Vec<ColorCount>)> {
     if entries.len() < 2 {
       return None;
@@ -1393,7 +1098,7 @@ impl MCBox {
     Some((
       BestSplit {
         axis,
-        pos,
+        last: CutRow::axis_key(packed(best_sorted[pos - 1].color), axis),
         red_num,
         red_den,
       },
@@ -1421,9 +1126,10 @@ impl MCBox {
     let mut sb = 0u64;
     let mut sa = 0u64;
     let mut n = 0u64;
-    for e in &self.entries {
+    for row in &self.rows {
+      let e = row.entry();
       let c = match true_counts {
-        Some(map) => *map.get(&packed(e.color)).unwrap_or(&e.count),
+        Some(map) => *map.get(&row.key).unwrap_or(&e.count),
         None => e.count,
       };
       sr += e.color.r as u64 * c;
@@ -1454,18 +1160,19 @@ fn channel_of(c: RGBA8, ch: usize) -> u8 {
   }
 }
 
-/// Round-to-nearest signed division `n / d` (`d > 0`), half-away-from-zero on
-/// the exact-half boundary. Used by the Oklab-space centroid update, where `a`/`b`
-/// moment sums can be negative — a truncating `/` would bias dark/saturated
-/// centroids toward zero. Pure `i128` integer, so the centroid is identical on
-/// every platform.
-#[inline]
-fn idiv_round(n: i128, d: i128) -> i128 {
-  debug_assert!(d > 0);
-  if n >= 0 {
-    (n + d / 2) / d
-  } else {
-    -((-n + d / 2) / d)
+/// Weighted-mean color of a cluster from its integer moments: the Oklab mean mapped back
+/// to sRGB (the space the assignment metric minimizes) and the separate alpha mean, each
+/// component rounded to nearest. Stored Oklab components are never negative, so adding half
+/// the divisor rounds correctly.
+fn moment_centroid(m: &index::Moments) -> RGBA8 {
+  let mean = |sum: u64| (sum + m.weight / 2) / m.weight;
+  let [l, a, b] = m.lab.map(|sum| mean(sum) as i32);
+  let (r, g, b) = oklab_to_rgb8(OkLab { l, a, b });
+  RGBA8 {
+    r,
+    g,
+    b,
+    a: mean(m.alpha) as u8,
   }
 }
 
@@ -1479,6 +1186,46 @@ fn idiv_round(n: i128, d: i128) -> i128 {
 #[inline]
 fn ward_merge_cost(ni: u128, nj: u128, d: u128) -> u128 {
   ni * nj * d / (ni + nj)
+}
+
+/// The cheapest pair of `slots` (ascending palette positions) to merge under
+/// [`ward_merge_cost`], or `None` with fewer than two slots. Strict `<` over the ascending
+/// pair scan keeps the lexicographically lowest pair on ties. Two dead slots (weight 0)
+/// merge for free: the merged color is unobservable.
+fn cheapest_merge(
+  slots: &[usize],
+  palette: &[RGBA8],
+  labs: &[OkLab],
+  weight: impl Fn(usize) -> u64,
+) -> Option<(usize, usize)> {
+  let mut best: Option<(usize, usize)> = None;
+  let mut best_cost = u128::MAX;
+  // Costs are compared as exact integers, but only when a float estimate does not already
+  // rule the pair out: the estimate is within a relative 2^-50 of the exact quotient and the
+  // floor removes less than 1, so a pair past this limit cannot be strictly cheaper.
+  let mut limit = f64::INFINITY;
+  for (at, &i) in slots.iter().enumerate() {
+    let wi = weight(i);
+    for &j in &slots[at + 1..] {
+      let wj = weight(j);
+      let d = pdist_oklab(labs[i], palette[i].a, labs[j], palette[j].a);
+      let cost = if wi + wj == 0 {
+        0
+      } else {
+        let (ni, nj) = (wi as f64, wj as f64);
+        if ni * nj / (ni + nj) * d as f64 > limit {
+          continue;
+        }
+        ward_merge_cost(wi as u128, wj as u128, d as u128)
+      };
+      if cost < best_cost {
+        best_cost = cost;
+        best = Some((i, j));
+        limit = cost as f64 * (1.0 + 1e-12) + 2.0;
+      }
+    }
+  }
+  best
 }
 
 /// Wu variance-minimizing median-cut (Xiaolin Wu, *Graphics Gems II*, 1991).
@@ -1503,6 +1250,8 @@ fn ward_merge_cost(ni: u128, nj: u128, d: u128) -> u128 {
 /// box-selection scan is `O(boxes)` and only the two new boxes recompute a split.
 /// Determinism: axis sort ties break on `packed`; box-selection ties break on the
 /// box's smallest `packed` entry; split ties break on lower axis then position.
+/// `f64` appears only as a screen in front of those exact comparisons (here and in
+/// [`cut`]): it skips candidates that provably lose and never decides a winner.
 ///
 /// `true_counts` (when `Some`) is threaded into [`MCBox::centroid`] so the final
 /// per-box centroid VALUE uses the PRE-CAP per-color clustering weights instead
@@ -1520,78 +1269,91 @@ fn median_cut(
   // total order.)
   //
   // `entries` are pre-collected and deterministically sorted by the caller, so
-  // the seed box order never depends on map iteration order.
-  let mut boxes: Vec<MCBox> = vec![MCBox::new(entries.to_vec())];
+  // the seed box order never depends on map iteration order. The sort below only
+  // establishes the packed order for callers that skipped it (tests).
+  let mut rows: Vec<CutRow> = entries.iter().map(CutRow::new).collect();
+  if !rows.is_sorted_by_key(|r| r.key) {
+    rows.sort_by_key(|r| r.key);
+  }
+  if max_colors <= 1 {
+    // A single box is never cut, so its best split is never needed.
+    let seed = MCBox {
+      rows,
+      bins: Bins::default(),
+      best: None,
+      reduction: 0.0,
+    };
+    return if entries.is_empty() {
+      Vec::new()
+    } else {
+      vec![seed.centroid(true_counts)]
+    };
+  }
+  let mut search = SplitSearch::default();
+  let bins = search.bins(&rows);
+  let mut boxes: Vec<MCBox> = vec![MCBox::new(rows, bins, &mut search)];
 
   while boxes.len() < max_colors {
     // Pick the box whose best split reduces SSE the most (largest red_num/red_den).
     // Tie-break on the box's smallest packed entry so the choice is deterministic;
     // boxes are disjoint, so `pmin` is unique per box.
-    let mut target: Option<usize> = None;
-    let mut best: Option<BestSplit> = None;
-    let mut best_pmin = u32::MAX;
+    let mut target: Option<(usize, BestSplit)> = None;
     for (i, b) in boxes.iter().enumerate() {
       let Some(split) = b.best else {
         continue; // unsplittable: < 2 entries or no SSE-reducing split.
       };
-      let take = match best {
+      let take = match target {
         None => true,
-        Some(cur) => match cmp_ratio(split.red_num, split.red_den, cur.red_num, cur.red_den) {
-          std::cmp::Ordering::Greater => true,
-          std::cmp::Ordering::Equal => b.pmin < best_pmin,
-          std::cmp::Ordering::Less => false,
-        },
+        Some((t, cur)) => {
+          let cur_box = &boxes[t];
+          // `reduction` is a correctly rounded quotient of two correctly rounded
+          // integers (relative error < 2^-51), so a gap this wide is a proven order;
+          // anything closer is compared exactly.
+          const NEAR_TIE: f64 = 1.0 - 1e-12;
+          if b.reduction < cur_box.reduction * NEAR_TIE {
+            false
+          } else if cur_box.reduction < b.reduction * NEAR_TIE {
+            true
+          } else {
+            match cmp_ratio(split.red_num, split.red_den, cur.red_num, cur.red_den) {
+              std::cmp::Ordering::Greater => true,
+              std::cmp::Ordering::Equal => b.pmin() < cur_box.pmin(),
+              std::cmp::Ordering::Less => false,
+            }
+          }
+        }
       };
       if take {
-        best = Some(split);
-        best_pmin = b.pmin;
-        target = Some(i);
+        target = Some((i, split));
       }
     }
-    let (Some(idx), Some(split)) = (target, best) else {
+    let Some((idx, split)) = target else {
       break; // every box is unsplittable; nothing left to do.
     };
 
-    let mut b = boxes.swap_remove(idx);
-    // `b.order` already holds `b.entries` in the chosen axis's `(channel,
-    // packed)` order — `compute_best_split` cached it while scoring — so the
-    // cut needs no redundant re-sort and yields the identical `[..pos] |
-    // [pos..]` split (the comparator is a total order via the `packed`
-    // tie-break, so the sorted sequence is unique).
-    let mut ordered = std::mem::take(&mut b.order);
-    // Debug-only sanity: the cached `order` really is sorted by the winning
-    // axis — the invariant that makes skipping the re-sort byte-identical.
-    debug_assert!(ordered.windows(2).all(|w| {
-      channel_of(w[0].color, split.axis)
-        .cmp(&channel_of(w[1].color, split.axis))
-        .then_with(|| packed(w[0].color).cmp(&packed(w[1].color)))
-        .is_le()
-    }));
-    let right = ordered.split_off(split.pos);
-    let left = ordered;
-    boxes.push(MCBox::new(left));
-    boxes.push(MCBox::new(right));
+    let halves = boxes.swap_remove(idx).split(&split, &mut search);
+    boxes.extend(halves);
   }
 
   boxes
     .iter()
-    .filter(|b| !b.entries.is_empty())
+    .filter(|b| !b.rows.is_empty())
     .map(|b| b.centroid(true_counts))
     .collect()
 }
 
 /// Finds the index of the nearest palette entry to the query (given its
 /// precomputed [`OkLab`] + alpha) by the PERCEPTUAL [`pdist_oklab`] metric, scanning
-/// CACHED palette Labs. This is the hot-loop assignment primitive: `rgb_to_oklab` is
-/// computed ONCE per query by the caller and once per palette entry in
-/// `palette_oklabs`, so the per-call cost is `O(palette · oklab_dist_sq)` with no
-/// cube roots. Lower index wins ties (`<`), exactly like the old `dist2` `nearest`.
+/// CACHED palette Labs. Lower index wins ties (`<`).
+///
+/// Test-only: this exhaustive scan DEFINES the assignment. Production searches go through
+/// the structures of [`index`], whose tests compare them against it.
 ///
 /// `guard_src_alpha` is the FINAL-REMAP visibility guard: the raw SOURCE pixel's alpha
 /// when this is a real remap of a source pixel (`remap_nearest`, `remap_dither`), the
 /// source color's alpha in `quality_score` (whose argmin must select the entry the
 /// remaps emit), or `0` to DISABLE the guard for clustering-context calls
-/// (`kmeans_objective`, `kmeans_refine`, the `nearest` wrapper used by the Wu split). It drives TWO SCORE terms
+/// (k-means, its objective, the `nearest` wrapper used by the Wu split). It drives TWO SCORE terms
 /// so a visible source pixel cannot be assigned to a much-dimmer entry and VANISH, both added to
 /// the `pdist_oklab` distance and both keyed on the raw source alpha: the gentle quadratic
 /// [`dim_penalty`] (see [`DIM_WEIGHT`]) that biases ANY visible source away from dimmer entries,
@@ -1611,9 +1373,6 @@ fn median_cut(
 /// D² reseed, and the Wu split are byte-identical; the guard otherwise touches ONLY the two
 /// final-remap sites and `quality_score`'s argmin. On a fully-opaque image every entry is `a == 255`, nothing is dimmer than an
 /// `a == 255` source, both terms are `0`, and output is byte-identical there too.
-/// Test-only now: production general-path calls go through [`quantize_simd::general_argmin`],
-/// which reproduces this scan bit-for-bit in f64 lanes (verified by the `kernel_matches_scalar`
-/// and `general_matches_scalar_*` tests); this stays compiled for tests as the readable reference.
 #[cfg(test)]
 #[inline]
 fn nearest_oklab(
@@ -1701,60 +1460,11 @@ fn nearest(palette: &[RGBA8], c: RGBA8) -> usize {
   nearest_oklab(&labs, &alphas, rgb_to_oklab(c.r, c.g, c.b), c.a, c.a > 0, 0)
 }
 
-/// Exact integer k-means objective for `palette` over `entries`, using the
-/// PERCEPTUAL assignment metric:
-/// `Σ_entries count · pdist(palette[nearest(palette, color)], color)`.
-///
-/// MUST use the same metric as assignment ([`pdist`]/[`nearest_oklab`]): the
-/// keep-best guard in [`kmeans_refine`] compares two palettes, and comparing them
-/// under a DIFFERENT metric than the one assignment minimizes would let it keep an
-/// RGB-better-but-OkLab-worse palette. Palette and entry Labs are cached once so the
-/// inner scan is cube-root-free.
-///
-/// Accumulated in `u128` so it is exact and overflow-free. The perceptual metric
-/// is larger than the old RGB one — re-derive the bound: `pdist ≤ ~1.07e9` (see
-/// [`pdist`]); `count` is a `u64` but `Σ count` IS the pixel count (`≤ 2^33` for
-/// any real image, `≤ 2^64` at the pure type limit), so
-/// `Σ count·pdist ≤ 2^64 · 1.07e9 ≈ 2^94`, with enormous margin under `u128`
-/// (`< 2^128`). No other accumulator sums
-/// `pdist`; the D² reseed weights (`count · pdist`) are bounded identically and
-/// already use `u128`.
-fn kmeans_objective(
-  palette: &[RGBA8],
-  entries: &[ColorCount],
-  entry_oklabs: &[OkLab],
-  entry_alphas: &[u8],
-) -> u128 {
-  debug_assert_eq!(entries.len(), entry_oklabs.len());
-  debug_assert_eq!(entries.len(), entry_alphas.len());
-  let soa = PaletteOkLabSoa::from_palette(palette);
-  let kernel = quantize_simd::detect();
-  // Sharded: each shard accumulates a partial `u128` objective over its
-  // contiguous entry range; the partials sum in shard order. Integer addition
-  // is associative and commutative and each entry's argmin is a pure function
-  // of (entry, palette), so the total is identical for ANY shard count.
-  let shards = shard_count(entries.len(), PAR_MIN_ENTRIES);
-  shard_reduce(entries.len(), shards, |s, e| {
-    let mut obj: u128 = 0;
-    for ei in s..e {
-      // `entry_oklabs[ei]` IS `rgb_to_oklab(e.color)` — the caller caches it once per
-      // refine instead of recomputing the cube-root conversion per objective call.
-      let qoklab = entry_oklabs[ei];
-      // Clustering objective: guard disabled (`0`) so the keep-best metric is pure `pdist`.
-      let idx = soa.nearest(kernel, qoklab, entry_alphas[ei], entry_alphas[ei] > 0, 0);
-      let d = pdist_oklab(qoklab, entry_alphas[ei], soa.labs[idx], soa.alpha[idx]).max(0) as u128;
-      obj += entries[ei].count as u128 * d;
-    }
-    obj
-  })
-  .into_iter()
-  .sum()
-}
-
 /// Lloyd / k-means relaxation over the histogram cells.
 ///
-/// Each pass assigns every distinct color to its nearest palette entry, then
-/// recomputes each entry as the population-weighted mean of its assigned cells.
+/// Each pass assigns every distinct color to its nearest palette entry
+/// ([`Clusters::assign`], exact and incremental), then recomputes each entry as the
+/// population-weighted mean of its assigned cells.
 /// Empty clusters are re-seeded with population-weighted D² sampling (k-means++,
 /// Arthur & Vassilvitskii 2007): each dead slot is filled by sampling an entry
 /// with probability proportional to `count · D²` — its squared residual distance
@@ -1763,7 +1473,7 @@ fn kmeans_objective(
 /// fixed-seed LCG makes the sequence fully deterministic across all runs.
 ///
 /// "Population"/`count` throughout means the entry's CLUSTERING weight — the
-/// importance-weighted histogram counts built by `build_importance` (flat
+/// importance-weighted histogram counts built by [`Histogram::build`] (flat
 /// regions count ~fully, edges ~1/8), not raw pixel population.
 ///
 /// The centroid update is the weighted mean in Oklab (mapped back through
@@ -1778,144 +1488,39 @@ fn kmeans_objective(
 /// pre-guard behavior, byte-for-byte, in that regime. When alpha varies,
 /// `pdist`'s per-pair `wa/510` color weighting and `da²·ALPHA_WEIGHT_LAB` term
 /// couple the assignment score to the center's own alpha, so the Oklab mean is
-/// still only the color part's minimizer and a pass CAN raise
-/// [`kmeans_objective`]. To never return a palette worse than its seed, we
+/// still only the color part's minimizer and a pass CAN raise the objective
+/// ([`Clusters::objective`]). To never return a palette worse than its seed, we
 /// snapshot the best palette+objective starting from the INPUT (seed), and
 /// after EACH pass (centroid update + any D² reseed) adopt the new palette
 /// whenever its objective is `<=` the best seen — DISCARDING only a pass that
 /// strictly RAISED the objective; on return `*palette` holds the best. The
 /// compare is exact integer (`u128`), so the decision is fully deterministic —
 /// no float, no RNG.
-fn kmeans_refine(palette: &mut [RGBA8], entries: &[ColorCount], iters: u8) {
+///
+/// On return `clusters` may be assigned to the last palette tried rather than the
+/// returned one; [`Clusters::assign`] is a no-op when they agree, which is the common
+/// case, so callers simply assign the palette they want to look at.
+fn kmeans_refine(palette: &mut [RGBA8], clusters: &mut Clusters, iters: u8) {
   // `iters == 0`: the palette already IS the seed and the loop below is a no-op,
-  // so return before paying for a seed objective scan the unguarded code
-  // computed and never used (same output bytes, strictly less work).
-  if palette.is_empty() || entries.is_empty() || iters == 0 {
+  // so return before paying for a scan.
+  if palette.is_empty() || clusters.entries.is_empty() || iters == 0 {
     return;
   }
   let k = palette.len();
 
-  // Cache every entry's OkLab ONCE: entries are scanned repeatedly (the assignment
-  // pass each iter, plus the D² reseed) and `rgb_to_oklab` is the cube-root cost, so
-  // computing it per-entry-per-scan would dominate. Alphas are kept alongside for
-  // the perceptual `pdist_oklab` alpha term.
-  //
-  // Sharded parallel map: each shard fills its own disjoint `labs`/`alphas`
-  // range with values that are a pure function of the entry (no reduction at
-  // all), so the arrays are identical for ANY shard count. `shard_count` is
-  // computed once here and reused by the per-pass assignment scan below
-  // (`entries.len()` is fixed for the whole refine).
-  let shards = shard_count(entries.len(), PAR_MIN_ENTRIES);
-  let mut entry_oklabs = vec![rgb_to_oklab(0, 0, 0); entries.len()];
-  let mut entry_alphas = vec![0u8; entries.len()];
-  shard_scatter2(
-    entries,
-    &mut entry_oklabs,
-    &mut entry_alphas,
-    shards,
-    |chunk, labs, alphas| {
-      for (i, e) in chunk.iter().enumerate() {
-        labs[i] = rgb_to_oklab(e.color.r, e.color.g, e.color.b);
-        alphas[i] = e.color.a;
-      }
-    },
-  );
-
   // Best-seen palette starts at the seed; the guard never returns worse than
-  // this. `best_obj` starts at u128::MAX so the FIRST pass's fused objective —
-  // which IS the seed's objective, since pass 0 scans under the seed palette —
-  // always adopts, reproducing the old standalone `kmeans_objective(seed)` call
-  // without a separate D×K scan.
+  // this. `best_obj` starts at u128::MAX so the FIRST pass's objective — which IS
+  // the seed's, since pass 0 scans under the seed palette — always adopts.
   let mut best: Vec<RGBA8> = palette.to_vec();
   let mut best_obj: u128 = u128::MAX;
   // Pre-update palette snapshot buffer for the fixed-point check (reused).
   let mut pre_pass: Vec<RGBA8> = Vec::with_capacity(k);
 
-  // Detect the opaque-scan kernel ONCE for the whole refine (cheap, but never per
-  // entry); the SoA is rebuilt each pass below because the centroids move.
-  let kernel = quantize_simd::detect();
-
   for _ in 0..iters {
-    // Cache the palette's Labs (SoA) for this pass's assignment scan, rebuilt each
-    // pass because the centroids moved.
-    let soa = PaletteOkLabSoa::from_palette(palette);
+    clusters.assign(palette);
 
-    // Accumulators per cluster: Oklab-space moment sums (the assignment metric
-    // is pdist_oklab, so the centroid that minimizes it is the weighted Oklab
-    // mean, not an RGBA mean) plus the alpha sum and the weight.
-    let mut sl = vec![0i128; k];
-    let mut sc_a = vec![0i128; k];
-    let mut sc_b = vec![0i128; k];
-    let mut sa = vec![0u64; k];
-    let mut wn = vec![0u64; k];
-
-    // FUSED objective: this assignment scan runs under the CURRENT palette p_i,
-    // so accumulating `count · pdist(assigned)` alongside the cluster sums yields
-    // exactly `kmeans_objective(p_i)` — same entries order, same `pdist_oklab`,
-    // same `u128` accumulation — folding the old standalone objective pass into
-    // the scan that was already running.
-    //
-    // Sharded: each shard keeps its own per-cluster accumulators (3 × k `i128`
-    // for the Oklab moments + 2 × k `u64`) plus a partial `u128` objective, merged
-    // into the shared accumulators in shard order below. Every merge is integer
-    // addition — associative and commutative — and each entry's assigned index
-    // is a pure function of (entry, palette), so `sl..wn`/`pass_obj` are
-    // identical for ANY shard count: the serial loop is simply the T == 1 case
-    // of the same body.
-    let mut pass_obj: u128 = 0;
-    let partials = shard_reduce(entries.len(), shards, |s, end| {
-      let mut sl = vec![0i128; k];
-      let mut sc_a = vec![0i128; k];
-      let mut sc_b = vec![0i128; k];
-      let mut sa = vec![0u64; k];
-      let mut wn = vec![0u64; k];
-      let mut obj: u128 = 0;
-      for ei in s..end {
-        let e = &entries[ei];
-        // Clustering assignment: guard disabled so centroids/palette stay byte-identical.
-        let idx = soa.nearest(
-          kernel,
-          entry_oklabs[ei],
-          entry_alphas[ei],
-          entry_alphas[ei] > 0,
-          0,
-        );
-        obj += e.count as u128
-          * pdist_oklab(
-            entry_oklabs[ei],
-            entry_alphas[ei],
-            soa.labs[idx],
-            soa.alpha[idx],
-          )
-          .max(0) as u128;
-        let c = e.count;
-        let el = entry_oklabs[ei];
-        sl[idx] += el.l as i128 * c as i128;
-        sc_a[idx] += el.a as i128 * c as i128;
-        sc_b[idx] += el.b as i128 * c as i128;
-        sa[idx] += e.color.a as u64 * c;
-        wn[idx] += c;
-      }
-      (sl, sc_a, sc_b, sa, wn, obj)
-    });
-    // Merge shard partials in shard order — all integer adds, so the merged
-    // accumulators equal the serial loop's for any T.
-    for (psl, psc_a, psc_b, psa, pwn, pobj) in partials {
-      for i in 0..k {
-        sl[i] += psl[i];
-        sc_a[i] += psc_a[i];
-        sc_b[i] += psc_b[i];
-        sa[i] += psa[i];
-        wn[i] += pwn[i];
-      }
-      pass_obj += pobj;
-    }
-
-    // Keep-best adoption of p_i (the palette this pass just scanned): identical
-    // to the old post-pass `kmeans_objective` adoption, shifted one pass earlier
-    // — the SAME palettes {seed .. final} are each evaluated exactly once under
-    // the same `<=` rule, so `best` ends byte-identical. `<=` (adopt on ties,
-    // keeping the LATEST equal-objective palette) is what preserves
+    // Keep-best adoption of p_i (the palette this pass just scanned). `<=` (adopt
+    // on ties, keeping the LATEST equal-objective palette) is what preserves
     // OPAQUE-NEUTRALITY: for `a==255` every pass is monotone non-increasing, so
     // the original (unguarded) code returns the LAST pass's palette — `<=`
     // reproduces that byte-for-byte (a strict `<` would instead freeze on the
@@ -1924,6 +1529,7 @@ fn kmeans_refine(palette: &mut [RGBA8], entries: &[ColorCount], iters: u8) {
     // that lowers no objective but fills a dead slot). The compare is exact
     // integer (`u128`), so `<=` stays fully deterministic — no float, no RNG in
     // the decision.
+    let pass_obj = clusters.objective();
     if pass_obj <= best_obj {
       best_obj = pass_obj;
       best.copy_from_slice(palette);
@@ -1947,140 +1553,34 @@ fn kmeans_refine(palette: &mut [RGBA8], entries: &[ColorCount], iters: u8) {
     // its own color). Alpha is NOT a OkLab component: it keeps its own
     // count-weighted mean (round-nearest, as before).
     let mut empty: Vec<usize> = Vec::new();
-    for i in 0..k {
-      if wn[i] == 0 {
+    for (i, slot) in palette.iter_mut().enumerate() {
+      let m = clusters.moments(i);
+      if m.weight == 0 {
         empty.push(i);
-        continue;
+      } else {
+        *slot = moment_centroid(&m);
       }
-      let n = wn[i];
-      let ni = n as i128;
-      let (r, g, b) = oklab_to_rgb8(OkLab {
-        l: idiv_round(sl[i], ni) as i32,
-        a: idiv_round(sc_a[i], ni) as i32,
-        b: idiv_round(sc_b[i], ni) as i32,
-      });
-      palette[i] = RGBA8 {
-        r,
-        g,
-        b,
-        a: ((sa[i] + n / 2) / n) as u8,
-      };
     }
-
-    // Re-seed empty clusters with population-weighted D² sampling (count · D²;
-    // k-means++, Arthur & Vassilvitskii 2007). A fixed-seed LCG makes the
-    // sequence deterministic across all runs. Multiple dead clusters in one pass
-    // get proper D² incremental updates so they spread across the gamut.
     if !empty.is_empty() {
-      // The centroids moved in place above, so the assignment-pass `pal_oklabs` is
-      // stale. Rebuild the live centers' Labs for the perceptual D² baseline.
-      let live_oklabs = palette_oklabs(palette);
-      // Initial PERCEPTUAL squared residuals: each entry's `pdist` to its NEAREST
-      // CURRENT LIVE center. k-means++ requires D² against the nearest center as
-      // it stands NOW (after the in-place centroid recompute), not the center of
-      // the cluster the entry was assigned to before that cluster moved. We scan
-      // only live clusters (`wn[i] > 0`); dead slots hold stale colors and must
-      // not seed their own D². The D² metric MUST match assignment (`pdist`), or
-      // the reseed would bias by an inconsistent (RGB) residual. This runs only
-      // inside `if !empty.is_empty()` (reseed events are rare) and is O(entries·k)
-      // with k ≤ 256 — acceptable. `min_d2` is `u64`: `pdist ≤ ~1.07e9` fits easily.
-      let mut min_d2: Vec<u64> = (0..entries.len())
-        .map(|ej| {
-          let mut best = u64::MAX;
-          for i in 0..k {
-            if wn[i] > 0 {
-              let d = pdist_oklab(
-                entry_oklabs[ej],
-                entry_alphas[ej],
-                live_oklabs[i],
-                palette[i].a,
-              )
-              .max(0) as u64;
-              if d < best {
-                best = d;
-              }
-            }
-          }
-          // `entries` is non-empty here, so >= 1 cluster is live and `best` is
-          // set; the fallback keeps it defined if that ever changes.
-          if best == u64::MAX { 0 } else { best }
-        })
-        .collect();
-
-      let mut lcg = Lcg(0x9E3779B97F4A7C15);
-
-      for &dead in &empty {
-        // k-means++ weight is population-weighted (count · D²): each entry is a
-        // histogram cell of `count` pixels, so a 10000-pixel color must be far
-        // likelier to seed a dead cluster than a 1-pixel outlier at the same
-        // residual. Weighting by D² alone would spend empty clusters on rare
-        // colors and starve high-population gamut regions.
-        let total: u128 = min_d2
-          .iter()
-          .zip(entries.iter())
-          .map(|(&d, e)| e.count as u128 * d as u128)
-          .sum();
-
-        let picked_idx = if total == 0 {
-          // Every entry already coincides with a center (all D² == 0; counts
-          // are >= 1 so this triggers iff every residual is 0): deterministic
-          // fallback — pick the entry with the smallest packed color.
-          entries
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, e)| packed(e.color))
-            .map(|(i, _)| i)
-            .unwrap_or(0)
-        } else {
-          let r = lcg.next_u64() as u128 % total;
-          let mut cum = 0u128;
-          let mut s = 0usize;
-          for (i, &d) in min_d2.iter().enumerate() {
-            cum += entries[i].count as u128 * d as u128;
-            if cum > r {
-              s = i;
-              break;
-            }
-          }
-          s
-        };
-
-        palette[dead] = entries[picked_idx].color;
-
-        // Incremental PERCEPTUAL D² update: reduce each entry's min_d2 if the
-        // just-placed center (an entry color, so its OkLab is `entry_oklabs[picked]`)
-        // is nearer under `pdist` — the same metric as the baseline above.
-        let picked_oklab = entry_oklabs[picked_idx];
-        let picked_a = entry_alphas[picked_idx];
-        for ej in 0..entries.len() {
-          let new_d =
-            pdist_oklab(picked_oklab, picked_a, entry_oklabs[ej], entry_alphas[ej]).max(0) as u64;
-          if new_d < min_d2[ej] {
-            min_d2[ej] = new_d;
-          }
-        }
-      }
+      reseed(palette, &empty, clusters);
     }
 
     // Fixed-point exit: if the centroid update + any D² reseed reproduced the
     // pre-pass palette BYTE-IDENTICALLY, every later pass would re-run the same
     // deterministic assignment, centroid, and reseed (the LCG is freshly seeded
-    // inside `if !empty.is_empty()` each pass, so a reseed on identical bytes
-    // makes identical picks) — the palette can never move again. All skipped
-    // adoptions compare this same `pass_obj` value against `best_obj`, which the
-    // single post-loop objective check reproduces exactly (the post-loop palette
-    // equals `pre_pass`, so its objective equals `pass_obj` already recorded).
+    // on every reseed, so a reseed on identical bytes makes identical picks) — the
+    // palette can never move again. All skipped adoptions compare this same
+    // `pass_obj` value against `best_obj`, which the post-loop check reproduces
+    // exactly (the post-loop palette equals `pre_pass`, so the state is current).
     if palette[..] == pre_pass[..] {
       break;
     }
   }
 
-  // ONE standalone objective for the final post-update palette (never scanned
-  // in-loop): the same `<=` adoption as the in-scan checks. Total standalone
-  // objective scans: 1 (was `iters + 1`); on a fixed-point break this evaluates
-  // the same palette the skipped passes would have — identical verdict.
-  let obj = kmeans_objective(palette, entries, &entry_oklabs, &entry_alphas);
-  if obj <= best_obj {
+  // The final post-update palette was never scanned in-loop: the same `<=`
+  // adoption as above.
+  clusters.assign(palette);
+  if clusters.objective() <= best_obj {
     best.copy_from_slice(palette);
   }
 
@@ -2088,57 +1588,73 @@ fn kmeans_refine(palette: &mut [RGBA8], entries: &[ColorCount], iters: u8) {
   palette.copy_from_slice(&best);
 }
 
-/// Per-cluster moment accumulators for the split-merge assignment scan. Each
-/// shard fills its own copy and the copies are merged by integer addition in
-/// shard order, so the merged accumulators are identical for ANY shard count —
-/// the serial pass is the T == 1 case of the same body.
-struct SmAcc {
-  // OkLab first moments: Σ count·(l, a, b).
-  sl: Vec<i128>,
-  sca: Vec<i128>,
-  scb: Vec<i128>,
-  // OkLab second moments: Σ count·(l², a², b²) — for the widest-variance split.
-  sl2: Vec<i128>,
-  sca2: Vec<i128>,
-  scb2: Vec<i128>,
-  // Alpha moments (alpha is not a OkLab component but IS a clustering channel).
-  sal: Vec<u64>,
-  sal2: Vec<u128>,
-  // Σ count per cluster.
-  wn: Vec<u64>,
-  // Internal SSE: Σ count·pdist(entry, assigned centroid) — this cluster's
-  // exact share of `kmeans_objective`.
-  sse: Vec<u128>,
-}
+/// Re-seeds the `empty` slots of `palette` with population-weighted D² sampling
+/// (count · D²; k-means++, Arthur & Vassilvitskii 2007). A fixed-seed LCG makes the
+/// sequence deterministic across all runs. Multiple dead clusters in one pass get
+/// proper D² incremental updates so they spread across the gamut.
+fn reseed(palette: &mut [RGBA8], empty: &[usize], clusters: &Clusters) {
+  let entries = clusters.entries;
+  // Initial PERCEPTUAL squared residuals: each entry's `pdist` to its NEAREST
+  // CURRENT LIVE center. k-means++ requires D² against the nearest center as
+  // it stands NOW (after the in-place centroid recompute), not the center of
+  // the cluster the entry was assigned to before that cluster moved. Only live
+  // clusters count: dead slots hold stale colors and must not seed their own D².
+  // The D² metric MUST match assignment (`pdist`), or the reseed would bias by an
+  // inconsistent (RGB) residual.
+  //
+  // `entries` is non-empty here, so at least one cluster is live.
+  let live: Vec<RGBA8> = (0..palette.len())
+    .filter(|i| !empty.contains(i))
+    .map(|i| palette[i])
+    .collect();
+  let mut min_d2 = clusters.set.distances(&live);
 
-impl SmAcc {
-  fn new(k: usize) -> Self {
-    SmAcc {
-      sl: vec![0; k],
-      sca: vec![0; k],
-      scb: vec![0; k],
-      sl2: vec![0; k],
-      sca2: vec![0; k],
-      scb2: vec![0; k],
-      sal: vec![0; k],
-      sal2: vec![0; k],
-      wn: vec![0; k],
-      sse: vec![0; k],
-    }
-  }
+  let mut lcg = Lcg(0x9E3779B97F4A7C15);
 
-  fn add(&mut self, o: &SmAcc) {
-    for i in 0..self.wn.len() {
-      self.sl[i] += o.sl[i];
-      self.sca[i] += o.sca[i];
-      self.scb[i] += o.scb[i];
-      self.sl2[i] += o.sl2[i];
-      self.sca2[i] += o.sca2[i];
-      self.scb2[i] += o.scb2[i];
-      self.sal[i] += o.sal[i];
-      self.sal2[i] += o.sal2[i];
-      self.wn[i] += o.wn[i];
-      self.sse[i] += o.sse[i];
+  for &dead in empty {
+    // k-means++ weight is population-weighted (count · D²): each entry is a
+    // histogram cell of `count` pixels, so a 10000-pixel color must be far
+    // likelier to seed a dead cluster than a 1-pixel outlier at the same
+    // residual. Weighting by D² alone would spend empty clusters on rare
+    // colors and starve high-population gamut regions.
+    let total: u128 = min_d2
+      .iter()
+      .zip(entries.iter())
+      .map(|(&d, e)| e.count as u128 * d as u128)
+      .sum();
+
+    let picked_idx = if total == 0 {
+      // Every entry already coincides with a center (all D² == 0; counts
+      // are >= 1 so this triggers iff every residual is 0): deterministic
+      // fallback — pick the entry with the smallest packed color.
+      entries
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, e)| packed(e.color))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+    } else {
+      let r = lcg.next_u64() as u128 % total;
+      let mut cum = 0u128;
+      let mut s = 0usize;
+      for (i, &d) in min_d2.iter().enumerate() {
+        cum += entries[i].count as u128 * d as u128;
+        if cum > r {
+          s = i;
+          break;
+        }
+      }
+      s
+    };
+
+    let picked = entries[picked_idx].color;
+    palette[dead] = picked;
+
+    // Incremental PERCEPTUAL D² update: reduce each entry's min_d2 if the
+    // just-placed center is nearer under `pdist` — the same metric as the baseline
+    // above.
+    for (d, new) in min_d2.iter_mut().zip(clusters.set.distances(&[picked])) {
+      *d = new.min(*d);
     }
   }
 }
@@ -2163,15 +1679,13 @@ impl SmAcc {
 ///     packed color on ties — is split off as a singleton instead;
 ///   * REFIT the candidate with two Lloyd passes via `kmeans_refine`.
 ///
-/// The candidate is ADOPTED only when `kmeans_objective` strictly improves —
+/// The candidate is ADOPTED only when the k-means objective strictly improves —
 /// the same keep-best accounting `kmeans_refine` applies to its own passes —
 /// and a rejected round ends refinement (the deterministic move would repeat
 /// identically). The palette length never changes: the merge frees exactly the
 /// slot the split consumes (merged pair lands on `i`, the freed slot `j` takes
-/// split child B, `s` takes child A). The current objective is free: it is the
-/// sum of the per-cluster internal SSE the assignment scan already computes
-/// (integer addition is associative — the grouped sum equals
-/// `kmeans_objective`'s flat one).
+/// split child B, `s` takes child A). The assignment behind a round is usually
+/// free too: it is the one the preceding refit ended on.
 ///
 /// Rounds are bounded by `min(iters, 4)`: the refinement budget scales with
 /// the Lloyd budget, and `iters == 0` — the max-speed config — skips the pass
@@ -2179,97 +1693,28 @@ impl SmAcc {
 /// it would refine). All comparisons are exact integers; every tie-break is a
 /// lowest-index rule (cluster slot, then slot pair, then packed entry color) —
 /// no RNG, no float.
-fn split_merge_refine(palette: &mut [RGBA8], entries: &[ColorCount], iters: u8) {
+fn split_merge_refine(palette: &mut [RGBA8], clusters: &mut Clusters, iters: u8) {
   let k = palette.len();
   let rounds = (iters as usize).min(4);
   // Need ≥3 live clusters for a merge+split to be expressible, ≥2 entries to
   // split at all. `rounds == 0` covers the `iters == 0` fast path.
-  if rounds == 0 || k < 3 || entries.len() < 2 {
+  if rounds == 0 || k < 3 || clusters.entries.len() < 2 {
     return;
   }
 
-  // Cache every entry's OkLab once for the whole refinement — the assignment
-  // scan, the merge cost, the split partition, and every objective call read
-  // them (same reason `kmeans_refine` builds the same cache).
-  let shards = shard_count(entries.len(), PAR_MIN_ENTRIES);
-  let mut entry_oklabs = vec![rgb_to_oklab(0, 0, 0); entries.len()];
-  let mut entry_alphas = vec![0u8; entries.len()];
-  shard_scatter2(
-    entries,
-    &mut entry_oklabs,
-    &mut entry_alphas,
-    shards,
-    |chunk, labs, alphas| {
-      for (i, e) in chunk.iter().enumerate() {
-        labs[i] = rgb_to_oklab(e.color.r, e.color.g, e.color.b);
-        alphas[i] = e.color.a;
-      }
-    },
-  );
-  let kernel = quantize_simd::detect();
-
   for _ in 0..rounds {
-    // Assignment scan under the CURRENT palette: per-entry cluster index plus
-    // the per-cluster moments and internal SSE. Sharded like the Lloyd pass:
-    // `assign` is a pure function of (entry, palette) written per contiguous
-    // shard range, and the moment partials merge by integer add — identical
-    // results for any shard count.
-    let soa = PaletteOkLabSoa::from_palette(palette);
-    let partials = shard_reduce(entries.len(), shards, |s, e| {
-      let mut assign_chunk = Vec::with_capacity(e - s);
-      let mut acc = SmAcc::new(k);
-      for ei in s..e {
-        let en = &entries[ei];
-        let idx = soa.nearest(
-          kernel,
-          entry_oklabs[ei],
-          entry_alphas[ei],
-          entry_alphas[ei] > 0,
-          0, // clustering assignment: guard disabled, same as kmeans_refine
-        );
-        assign_chunk.push(idx as u32);
-        let c = en.count;
-        let ci = c as i128;
-        let el = entry_oklabs[ei];
-        let ea = entry_alphas[ei];
-        acc.sl[idx] += el.l as i128 * ci;
-        acc.sca[idx] += el.a as i128 * ci;
-        acc.scb[idx] += el.b as i128 * ci;
-        acc.sl2[idx] += el.l as i128 * el.l as i128 * ci;
-        acc.sca2[idx] += el.a as i128 * el.a as i128 * ci;
-        acc.scb2[idx] += el.b as i128 * el.b as i128 * ci;
-        acc.sal[idx] += ea as u64 * c;
-        acc.sal2[idx] += ea as u128 * ea as u128 * c as u128;
-        acc.wn[idx] += c;
-        acc.sse[idx] +=
-          c as u128 * pdist_oklab(el, ea, soa.labs[idx], soa.alpha[idx]).max(0) as u128;
-      }
-      (assign_chunk, acc)
-    });
-    // Merge partials in shard order — the chunk ranges are contiguous and
-    // ordered, so concatenating them IS the scatter; the acc merge is integer
-    // addition.
-    let mut assign = vec![0u32; entries.len()];
-    let mut acc = SmAcc::new(k);
-    let mut off = 0usize;
-    for (chunk, part) in partials {
-      assign[off..off + chunk.len()].copy_from_slice(&chunk);
-      off += chunk.len();
-      acc.add(&part);
-    }
-    // The palette's current objective: the same Σ count·pdist(assigned) the
-    // Lloyd pass fuses — grouped per-cluster instead of flat, equal by integer
-    // associativity.
-    let cur_obj: u128 = acc.sse.iter().sum();
+    clusters.assign(palette);
+    let cur_obj = clusters.objective();
+    let moments: Vec<index::Moments> = (0..k).map(|i| clusters.moments(i)).collect();
 
     // SPLIT choice: the live cluster with the largest internal SSE. Strict `>`
     // keeps the LOWEST slot index on ties. All-zero SSE means the palette
     // covers every entry — nothing a split can improve.
     let mut s = usize::MAX;
-    let mut best_sse = 0u128;
-    for i in 0..k {
-      if acc.wn[i] > 0 && acc.sse[i] > best_sse {
-        best_sse = acc.sse[i];
+    let mut best_sse = 0;
+    for (i, m) in moments.iter().enumerate() {
+      if m.sse > best_sse {
+        best_sse = m.sse;
         s = i;
       }
     }
@@ -2279,167 +1724,116 @@ fn split_merge_refine(palette: &mut [RGBA8], entries: &[ColorCount], iters: u8) 
 
     // MERGE choice: the live pair (i, j), i < j, both != s, minimizing the
     // Ward-style moment cost — the approximate objective increase of folding
-    // the pair into its weighted-mean centroid. Strict `<` keeps the lowest
-    // (i, j) slot pair on ties.
-    let mut mi = usize::MAX;
-    let mut mj = usize::MAX;
-    let mut best_cost = u128::MAX;
-    for i in 0..k {
-      if acc.wn[i] == 0 || i == s {
-        continue;
-      }
-      for j in i + 1..k {
-        if acc.wn[j] == 0 || j == s {
-          continue;
-        }
-        let ni = acc.wn[i] as u128;
-        let nj = acc.wn[j] as u128;
-        let d = pdist_oklab(soa.labs[i], soa.alpha[i], soa.labs[j], soa.alpha[j]).max(0) as u128;
-        let cost = ward_merge_cost(ni, nj, d);
-        if cost < best_cost {
-          best_cost = cost;
-          mi = i;
-          mj = j;
-        }
-      }
-    }
-    if mi == usize::MAX {
+    // the pair into its weighted-mean centroid.
+    let live: Vec<usize> = (0..k)
+      .filter(|&i| moments[i].weight > 0 && i != s)
+      .collect();
+    let Some((mi, mj)) = cheapest_merge(&live, palette, &clusters.labs, |i| moments[i].weight)
+    else {
       break; // fewer than two live clusters besides s — no merge possible
-    }
+    };
 
     // Widest-variance channel of s: per-channel Σ w·(x−mean)² computed
     // exactly as (Σwx²·n − (Σwx)²)/n (Cauchy–Schwarz keeps it ≥ 0). Alpha's
     // contribution is scaled by ALPHA_WEIGHT_LAB — its weight in `pdist` —
     // so the comparison is in objective units. Lowest channel index on ties.
-    let ns = acc.wn[s] as i128;
-    let nsu = ns as u128;
-    let chan_sse = [
-      (acc.sl2[s] * ns - acc.sl[s] * acc.sl[s]) / ns,
-      (acc.sca2[s] * ns - acc.sca[s] * acc.sca[s]) / ns,
-      (acc.scb2[s] * ns - acc.scb[s] * acc.scb[s]) / ns,
-      ((acc.sal2[s] * nsu - acc.sal[s] as u128 * acc.sal[s] as u128) / nsu) as i128
-        * ALPHA_WEIGHT_LAB as i128,
-    ];
+    let channels = |lab: OkLab, alpha: u8| [lab.l as u64, lab.a as u64, lab.b as u64, alpha as u64];
+    let ns = moments[s].weight;
+    let [sl, sa, sb] = moments[s].lab;
+    let first = [sl, sa, sb, moments[s].alpha];
+    let mut second = [0u128; 4];
+    let mut members = 0usize;
+    clusters.for_members(s, |lab, alpha, w, _| {
+      members += 1;
+      for (sum, x) in second.iter_mut().zip(channels(lab, alpha)) {
+        *sum += (x * x) as u128 * w as u128;
+      }
+    });
+    if members < 2 {
+      break; // a singleton cluster cannot split
+    }
     let mut ch = 0usize;
-    for c in 1..4 {
-      if chan_sse[c] > chan_sse[ch] {
+    let mut widest = 0;
+    for c in 0..4 {
+      let (n, sum) = (ns as u128, first[c] as u128);
+      let unit = if c == 3 { ALPHA_WEIGHT_LAB as u128 } else { 1 };
+      let sse = (second[c] * n - sum * sum) / n * unit;
+      if sse > widest {
+        widest = sse;
         ch = c;
       }
     }
-    let (ch_sum, ch_val): (i128, &dyn Fn(usize) -> i128) = match ch {
-      0 => (acc.sl[s], &|ei: usize| entry_oklabs[ei].l as i128),
-      1 => (acc.sca[s], &|ei: usize| entry_oklabs[ei].a as i128),
-      2 => (acc.scb[s], &|ei: usize| entry_oklabs[ei].b as i128),
-      _ => (acc.sal[s] as i128, &|ei: usize| entry_alphas[ei] as i128),
-    };
 
     // Partition s's members at the weighted mean — `val·n <= Σwx` compares
-    // against the TRUE mean without a rounding division.
-    let members_s: Vec<usize> = (0..entries.len())
-      .filter(|&ei| assign[ei] as usize == s)
-      .collect();
-    if members_s.len() < 2 {
-      break; // a singleton cluster cannot split
-    }
-    let mut child_a: Vec<usize> = Vec::new();
-    let mut child_b: Vec<usize> = Vec::new();
-    for &ei in &members_s {
-      if ch_val(ei) * ns <= ch_sum {
-        child_a.push(ei);
-      } else {
-        child_b.push(ei);
+    // against the TRUE mean without a rounding division — and sum each child's
+    // moments, which is all its centroid needs.
+    let add = |m: &mut index::Moments, lab: OkLab, alpha: u8, w: u64| {
+      for (sum, x) in m.lab.iter_mut().zip([lab.l, lab.a, lab.b]) {
+        *sum += x as u64 * w;
       }
-    }
-    if child_a.is_empty() || child_b.is_empty() {
+      m.alpha += alpha as u64 * w;
+      m.weight += w;
+    };
+    let mut child_a = index::Moments::default();
+    let mut child_b = index::Moments::default();
+    clusters.for_members(s, |lab, alpha, w, _| {
+      let low = channels(lab, alpha)[ch] as u128 * ns as u128 <= first[ch] as u128;
+      add(if low { &mut child_a } else { &mut child_b }, lab, alpha, w);
+    });
+    if child_a.weight == 0 || child_b.weight == 0 {
       // Degenerate mean partition (every member shares the channel value):
       // split off the highest-residual member — lowest packed color on ties —
       // so the split still targets the worst-fit color.
+      let mean = |sum: u64| (sum + ns / 2) / ns;
       let centroid = OkLab {
-        l: idiv_round(acc.sl[s], ns) as i32,
-        a: idiv_round(acc.sca[s], ns) as i32,
-        b: idiv_round(acc.scb[s], ns) as i32,
+        l: mean(sl) as i32,
+        a: mean(sa) as i32,
+        b: mean(sb) as i32,
       };
-      let centroid_a = ((acc.sal[s] + acc.wn[s] / 2) / acc.wn[s]) as u8;
-      let mut worst = usize::MAX;
-      let mut worst_d = -1i64;
-      for &ei in &members_s {
-        let d = pdist_oklab(entry_oklabs[ei], entry_alphas[ei], centroid, centroid_a);
-        if worst == usize::MAX
-          || d > worst_d
-          || (d == worst_d && packed(entries[ei].color) < packed(entries[worst].color))
-        {
-          worst = ei;
-          worst_d = d;
+      let centroid_a = mean(moments[s].alpha) as u8;
+      let mut worst: Option<(i64, usize)> = None;
+      clusters.for_members(s, |lab, alpha, _, ei| {
+        let d = pdist_oklab(lab, alpha, centroid, centroid_a);
+        let color = |i: usize| packed(clusters.entries[i].color);
+        if worst.is_none_or(|(wd, wi)| d > wd || (d == wd && color(ei) < color(wi))) {
+          worst = Some((d, ei));
         }
-      }
-      child_b.clear();
-      child_b.push(worst);
-      child_a = members_s
-        .iter()
-        .copied()
-        .filter(|&ei| ei != worst)
-        .collect();
+      });
+      child_a = index::Moments::default();
+      child_b = index::Moments::default();
+      clusters.for_members(s, |lab, alpha, w, ei| {
+        let is_worst = worst.is_some_and(|(_, wi)| wi == ei);
+        add(
+          if is_worst { &mut child_b } else { &mut child_a },
+          lab,
+          alpha,
+          w,
+        );
+      });
     }
 
-    // Weighted OkLab-mean centroid of a member set (same update the Lloyd pass
-    // uses: Oklab mean via oklab_to_rgb8, separate round-nearest alpha mean).
-    let centroid_of = |members: &[usize]| -> RGBA8 {
-      let mut sl = 0i128;
-      let mut sca = 0i128;
-      let mut scb = 0i128;
-      let mut sal = 0u64;
-      let mut n = 0u64;
-      for &ei in members {
-        let c = entries[ei].count;
-        let ci = c as i128;
-        sl += entry_oklabs[ei].l as i128 * ci;
-        sca += entry_oklabs[ei].a as i128 * ci;
-        scb += entry_oklabs[ei].b as i128 * ci;
-        sal += entry_alphas[ei] as u64 * c;
-        n += c;
-      }
-      let ni = n as i128;
-      let (r, g, b) = oklab_to_rgb8(OkLab {
-        l: idiv_round(sl, ni) as i32,
-        a: idiv_round(sca, ni) as i32,
-        b: idiv_round(scb, ni) as i32,
-      });
-      RGBA8 {
-        r,
-        g,
-        b,
-        a: ((sal + n / 2) / n) as u8,
-      }
-    };
-
     // Merged pair's centroid = the moment-mean of the union.
-    let nij = acc.wn[mi] + acc.wn[mj];
-    let niji = nij as i128;
-    let (mr, mg, mb) = oklab_to_rgb8(OkLab {
-      l: idiv_round(acc.sl[mi] + acc.sl[mj], niji) as i32,
-      a: idiv_round(acc.sca[mi] + acc.sca[mj], niji) as i32,
-      b: idiv_round(acc.scb[mi] + acc.scb[mj], niji) as i32,
-    });
-    let merged = RGBA8 {
-      r: mr,
-      g: mg,
-      b: mb,
-      a: ((acc.sal[mi] + acc.sal[mj] + nij / 2) / nij) as u8,
+    let (x, y) = (&moments[mi], &moments[mj]);
+    let merged = index::Moments {
+      lab: std::array::from_fn(|c| x.lab[c] + y.lab[c]),
+      alpha: x.alpha + y.alpha,
+      weight: x.weight + y.weight,
+      sse: 0,
     };
 
     // K-preserving move: merged pair on `mi`, split child A on `s`, split
     // child B on the freed merge slot `mj`.
     let mut cand: Vec<RGBA8> = palette.to_vec();
-    cand[mi] = merged;
-    cand[s] = centroid_of(&child_a);
-    cand[mj] = centroid_of(&child_b);
+    cand[mi] = moment_centroid(&merged);
+    cand[s] = moment_centroid(&child_a);
+    cand[mj] = moment_centroid(&child_b);
 
     // Refit: two Lloyd passes with kmeans_refine's own keep-best guard (and
     // its D² reseed if the move emptied a cluster), then the same strict-
     // improvement adoption the outer keep-best accounting uses.
-    kmeans_refine(&mut cand, entries, 2);
-    let cand_obj = kmeans_objective(&cand, entries, &entry_oklabs, &entry_alphas);
-    if cand_obj < cur_obj {
+    kmeans_refine(&mut cand, clusters, 2);
+    clusters.assign(&cand);
+    if clusters.objective() < cur_obj {
       palette.copy_from_slice(&cand);
     } else {
       break; // rejected — the deterministic move would repeat identically
@@ -2447,45 +1841,31 @@ fn split_merge_refine(palette: &mut [RGBA8], entries: &[ColorCount], iters: u8) 
   }
 }
 
-/// Nearest-color remap with a per-color memoization cache (no dithering).
-fn remap_nearest(px: &[RGBA8], palette: &[RGBA8], bits: u8) -> Vec<u8> {
-  // Palette Labs cached once (SoA); the per-color cache only computes `rgb_to_oklab`
-  // for each DISTINCT canonical key once (perceptual assignment via the dispatched scan).
-  // `soa`/`kernel` are detected ONCE here and shared read-only by every shard —
-  // detecting inside a worker would still return the same value, but hoisting
-  // is cheaper and keeps the test-only kernel override on the calling thread.
-  let soa = PaletteOkLabSoa::from_palette(palette);
-  let kernel = quantize_simd::detect();
-  // Pre-allocated output, filled via disjoint per-shard slices: each shard
-  // keeps its own memo `cache` and writes ONLY its own `indices` range.
-  // Order-free memo (probe-only): FastMap is byte-identical here because the
-  // map is never iterated — each distinct key produces its index on first
-  // sight. The per-key argmin is a pure function of (key, palette), so a shard
-  // boundary can only make two shards compute the same key twice — never a
-  // different index. The buffer is therefore identical for ANY shard count.
-  let mut indices = vec![0u8; px.len()];
+/// Nearest-color remap (no dithering): `assignment` holds the palette index of every
+/// distinct visible color ([`EntrySet::remap`]), so each pixel is one table lookup. Fully
+/// transparent pixels take the reserved `a == 0` slot when the palette has one.
+///
+/// Sharded into disjoint output slices; a pixel's index is a pure function of its color, so
+/// the buffer is identical for any shard count.
+fn remap_nearest(
+  px: &[RGBA8],
+  bits: u8,
+  colors: &ColorLookup,
+  assignment: &[u8],
+  transparent: u8,
+) -> Vec<u8> {
   let shards = shard_count(px.len(), PAR_MIN_PIXELS);
-  shard_scatter(px, &mut indices, shards, |chunk, out| {
-    let mut cache: FastMap<RGBA8, u8> = FastMap::default();
-    for (i, &p) in chunk.iter().enumerate() {
-      let key = canonical_key(p, bits);
-      out[i] = *cache.entry(key).or_insert_with(|| {
-        // `key` IS the (posterized) source pixel, so its alpha is the source visibility:
-        // `skip_transparent = key.a > 0` (a visible key must not resolve to the transparent
-        // slot) and the FINAL-REMAP visibility guard is keyed on the same source alpha
-        // `key.a` (posterize never touches alpha) so a visible pixel cannot vanish onto a
-        // much-dimmer entry.
-        soa.nearest(
-          kernel,
-          rgb_to_oklab(key.r, key.g, key.b),
-          key.a,
-          key.a > 0,
-          key.a,
-        ) as u8
-      });
-    }
+  if shards <= 1 {
+    let mut indices = vec![0u8; px.len()];
+    colors.map_pixels(px, bits, assignment, transparent, &mut indices);
+    return indices;
+  }
+  let partials = shard_reduce(px.len(), shards, |s, e| {
+    let mut part = vec![0u8; e - s];
+    colors.map_pixels(&px[s..e], bits, assignment, transparent, &mut part);
+    part
   });
-  indices
+  partials.concat()
 }
 
 // ---------------------------------------------------------------------------
@@ -2560,6 +1940,7 @@ const DITHER_MAX_STRENGTH: f32 = 1.0;
 /// Sweep: 256.0 ..= 4096.0 (lower => suppress dither on more texture => smaller;
 /// higher => dither into more textured regions => bigger/safer).
 const DITHER_EDGE_ACT: f32 = 2048.0;
+const _: () = assert!(DITHER_EDGE_ACT > 0.0);
 
 /// Strength multiplier retained in maximally-active (edge) regions, in `[0, 1]`.
 /// 0.0 == hard edge-stop, but that fully zeroes a smooth HIGH-residual pixel
@@ -2599,7 +1980,7 @@ const DITHER_ERR_CLAMP: f32 = 192.0;
 
 /// Per-channel HARD dead-zone on residual: drop below threshold, pass through
 /// unchanged above. Deterministic pure-f32; identity when the const is 0.0.
-#[inline]
+#[inline(always)]
 fn dither_deadzone(v: f32) -> f32 {
   if DITHER_ERR_DEADZONE <= 0.0 {
     return v;
@@ -2631,10 +2012,11 @@ fn dither_clamp_err(v: f32) -> f32 {
 /// real posterized color, so soft anti-aliased edges still get proportional
 /// treatment. O(1) per pixel.
 ///
-/// Returns the raw `dist2` as `i64` — the integer core behind
-/// [`dither_source_activity`] (which casts to `f32` for the strength ramp) and
-/// the signal [`importance_weight`] consumes for the clustering histogram.
-#[inline]
+/// Returns the raw `dist2` — the signal behind both the dither strength ramp
+/// ([`dither_edge_factor`]) and the clustering histogram ([`importance_weight`]).
+///
+/// Test-only: production computes whole rows of it with [`ActivityRows`].
+#[cfg(test)]
 fn source_activity(
   px: &[RGBA8],
   width: usize,
@@ -2683,49 +2065,31 @@ fn source_activity(
   act
 }
 
-/// `f32` form of [`source_activity`] for the dither strength ramp — the ONLY
-/// caller that wants the signal as a float. The cast is a single exact
-/// `i64 -> f32` conversion (the value is ≤ ~390150, exactly representable), so
-/// the ramp sees identical bits to before this refactor.
-#[inline]
-fn dither_source_activity(
-  px: &[RGBA8],
-  width: usize,
-  height: usize,
-  x: usize,
-  y: usize,
-  here: RGBA8,
-  bits: u8,
-) -> f32 {
-  source_activity(px, width, height, x, y, here, bits) as f32
-}
-
 /// Maps a post-quantization residual `dist2` and a source-activity `dist2` to a
 /// dither strength in `[0, DITHER_MAX_STRENGTH]`.
 ///
 /// `ramp`  : residual LO..HI -> 0..1 (the self-correcting banding signal).
 /// `edge`  : activity 0..EDGE_ACT -> 1..EDGE_FLOOR (edge/texture suppressor).
-/// strength = ramp * edge * MAX_STRENGTH.
+/// `strength = ramp * edge * MAX_STRENGTH`.
 ///
 /// Pure f32 over integer-derived `dist2` inputs; no RNG, no f64 in control flow,
 /// no map iteration. Identical inputs -> identical bits on every run/process.
-#[inline]
-fn dither_strength(resid: f32, activity: f32) -> f32 {
+///
+/// The edge term depends only on the source, so the dither computes it a row at a time
+/// ([`dither_edge_factor`]) and passes it in.
+#[inline(always)]
+fn dither_strength(resid: f32, edge: f32) -> f32 {
   // Residual ramp: clean map -> 0, banding map -> 1.
-  let span = DITHER_RESID_HI - DITHER_RESID_LO;
-  let ramp = if span <= 0.0 {
-    if resid >= DITHER_RESID_HI { 1.0 } else { 0.0 }
-  } else {
-    ((resid - DITHER_RESID_LO) / span).clamp(0.0, 1.0)
-  };
-  // Edge suppressor: flat source -> 1.0, hard edge -> DITHER_EDGE_FLOOR.
-  let edge = if DITHER_EDGE_ACT <= 0.0 {
-    DITHER_EDGE_FLOOR
-  } else {
-    let t = (activity / DITHER_EDGE_ACT).clamp(0.0, 1.0);
-    1.0 - (1.0 - DITHER_EDGE_FLOOR) * t
-  };
+  let ramp = ((resid - DITHER_RESID_LO) / (DITHER_RESID_HI - DITHER_RESID_LO)).clamp(0.0, 1.0);
   (ramp * edge * DITHER_MAX_STRENGTH).clamp(0.0, 1.0)
+}
+
+/// Edge suppressor of [`dither_strength`]: flat source -> 1.0, hard edge ->
+/// [`DITHER_EDGE_FLOOR`].
+#[inline(always)]
+fn dither_edge_factor(activity: f32) -> f32 {
+  let t = (activity / DITHER_EDGE_ACT).clamp(0.0, 1.0);
+  1.0 - (1.0 - DITHER_EDGE_FLOOR) * t
 }
 
 /// Ostromoukhov variable-coefficient error-diffusion table: the published
@@ -2906,7 +2270,7 @@ const fn ostromoukhov_luma(c: RGBA8) -> usize {
 /// Three-tap intensity-indexed kernel over `f32` RGBA error rows; alpha is
 /// dithered alongside color. Serpentine (boustrophedon) scanning alternates row
 /// direction to avoid directional artifacts. Perceptual nearest-entry selection
-/// (`PaletteOkLabSoa::nearest`) sees the FULL accumulated inbound error — only the
+/// ([`NearestGrid::nearest`]) sees the FULL accumulated inbound error — only the
 /// OUTBOUND diffused error is scaled by strength — so upstream gradient energy
 /// is always honored at index selection and no bright/dark seam forms where
 /// strength drops.
@@ -2925,130 +2289,127 @@ fn remap_dither(px: &[RGBA8], width: usize, height: usize, palette: &[RGBA8], bi
   if width == 0 || height == 0 {
     return indices;
   }
-  // Deliberately SERIAL: error diffusion propagates each pixel's quantization
-  // residual into not-yet-visited neighbors, so pixel i's target depends on
-  // the exact accumulated state left by its serpentine predecessors — a
-  // sequential recurrence no sharding can reproduce byte-identically.
-  // Cache the palette Labs ONCE (SoA): the palette is fixed across every pixel, so
-  // `rgb_to_oklab` runs `palette.len()` times here, not once per pixel. The per-pixel
-  // query OkLab (for `want`) is still computed per pixel — `want` varies — but that is
-  // a single `rgb_to_oklab` per visible pixel (the residual stays on RGB `dist2`).
-  let soa = PaletteOkLabSoa::from_palette(palette);
-  let kernel = quantize_simd::detect();
-  // Linear-light version of every palette entry, computed ONCE — the per-pixel
-  // `chosen_lin` lookup then indexes this instead of running `srgb_to_linear_f`
-  // ×3 per pixel. Identical f32 values (same function, same inputs).
-  let palette_lin: Vec<[f32; 3]> = palette
+  let index = PaletteIndex::new(palette);
+  let mut source = ActivityRows::new(px, width, height, bits, 0);
+  if index.all_opaque() && px.iter().fold(255, |and, p| and & p.a) == 255 {
+    dither_opaque(&mut source, palette, &index, width, &mut indices);
+  } else {
+    dither_translucent(&mut source, palette, &index, width, &mut indices);
+  }
+  indices
+}
+
+quantize_simd::multiversion! {
+  fn dither_opaque(
+    source: &mut ActivityRows, palette: &[RGBA8], index: &PaletteIndex, width: usize,
+    indices: &mut [u8],
+  ) = dither_rows::<true>;
+}
+quantize_simd::multiversion! {
+  fn dither_translucent(
+    source: &mut ActivityRows, palette: &[RGBA8], index: &PaletteIndex, width: usize,
+    indices: &mut [u8],
+  ) = dither_rows::<false>;
+}
+
+/// The body of [`remap_dither`]. `OPAQUE` asserts that every pixel and every palette entry
+/// has `a == 255`; the alpha error is then identically zero and all of its work is skipped.
+///
+/// Deliberately SERIAL: error diffusion propagates each pixel's quantization residual into
+/// not-yet-visited neighbors, so pixel i's target depends on the exact accumulated state left
+/// by its serpentine predecessors — a sequential recurrence no sharding can reproduce
+/// byte-identically.
+#[inline(always)]
+fn dither_rows<const OPAQUE: bool>(
+  source: &mut ActivityRows,
+  palette: &[RGBA8],
+  index: &PaletteIndex,
+  width: usize,
+  indices: &mut [u8],
+) {
+  let mut grid = NearestGrid::new(index);
+  // Linear-light version of every palette entry, computed ONCE. Lane 3 is unused.
+  let palette_lin: Vec<[f32; 4]> = palette
     .iter()
     .map(|p| {
       [
         srgb_to_linear_f(p.r),
         srgb_to_linear_f(p.g),
         srgb_to_linear_f(p.b),
+        0.0,
       ]
     })
     .collect();
-  // Two error rows of (r, g, b, a) deltas in f32 for sub-unit accumulation.
-  let mut cur = vec![[0f32; 4]; width];
-  let mut next = vec![[0f32; 4]; width];
+  // Error arriving from the row above, and the error this row sends to the one below:
+  // COLOR in linear units in channels 0..=2, ALPHA in sRGB units in channel 3.
+  let mut inbound = vec![[0f32; 4]; width];
+  let mut outbound = vec![[0f32; 4]; width];
+  let mut edges = vec![0f32; width];
 
-  // Run memo for ZERO-inbound-error pixels: when `e == [0;4]`, `want` /
-  // `want_lin` / `idx` are pure functions of (`src`, the fixed palette,
-  // `px[base].a`), so a consecutive same-`src` pixel would recompute the
-  // identical selection — reuse it and skip `rgb_to_oklab` + the palette scan.
-  // Only a pixel that COMPUTED under `e == [0;4]` may populate the memo (a
-  // nonzero inbound error changes `want`, so that result isn't zero-error
-  // reusable). `resid`/`activity`/`err` still run per-pixel below: `resid` is a
-  // pure function of (`want`, `chosen`) — recomputed as a cheap integer — while
-  // `activity`/`strength` are position-dependent. `memo_src` starts at alpha 0,
-  // which can never equal a live `src` (transparent pixels are `continue`d and
-  // posterize never touches alpha, so `src.a > 0` always) — an empty-slot
-  // marker needing no flag. Byte-identical: identical inputs → identical index.
-  let mut memo_src = RGBA8::default();
-  let mut memo_want = RGBA8::default();
-  let mut memo_want_lin = [0f32; 3];
-  let mut memo_idx = 0usize;
-
-  for y in 0..height {
-    for slot in next.iter_mut() {
-      *slot = [0.0; 4];
+  for (y, indices) in indices.chunks_exact_mut(width).enumerate() {
+    let (row, activity) = source.advance();
+    let (row, activity) = (&row[..width], &activity[..width]);
+    for (edge, &act) in edges.iter_mut().zip(activity) {
+      *edge = dither_edge_factor(act as f32);
     }
+    let edges = &edges[..width];
+    let inbound_row = &inbound[..width];
+    let outbound_row = &mut outbound[..width];
     let l2r = y % 2 == 0;
+    // The error the previous pixel sent to this one, and the diagonal share it sent to the
+    // pixel below this one. Carrying both in registers leaves a single write per pixel; the
+    // additions keep the order a scatter into two error rows would have.
+    let mut forward = [0f32; 4];
+    let mut diagonal = [0f32; 4];
     for step in 0..width {
       let x = if l2r { step } else { width - 1 - step };
-      let base = y * width + x;
+      let [r, g, b, a] = row[x].to_be_bytes();
       // Fully-transparent pixels carry a "don't care" matte RGB. Skip them: the
-      // transparent-slot override in quantize_pass assigns their index, and
+      // transparent-slot override in finish_pass assigns their index, and
       // diffusing their matte error would tint visible neighbors.
-      if px[base].a == 0 {
+      if !OPAQUE && a == 0 {
+        outbound_row[x] = diagonal;
+        forward = [0.0; 4];
+        diagonal = [0.0; 4];
         continue;
       }
-      let src = posterize(px[base], bits);
       // Apply accumulated inbound error: COLOR in linear units (the [0,1] clamp on the
       // target is the only bound needed — bounding the *error* would drop energy and
       // break error-diffusion's DC/unity-gain guarantee), ALPHA in sRGB units. Index
       // selection always uses this FULL inbound error.
-      let e = cur[x];
-      let (want, want_lin, idx) = if e == [0.0; 4] && src == memo_src {
-        // Memo hit: a zero-error pixel whose posterized color matches the last
-        // zero-error pixel — `want`/`want_lin`/`idx` recompute identically.
-        (memo_want, memo_want_lin, memo_idx)
-      } else {
-        // Source COLOR in LINEAR light; ALPHA stays in 0..255 (coverage, not
-        // gamma-encoded). The error buffers carry linear COLOR error in channels
-        // 0..=2 and sRGB ALPHA error in channel 3.
-        let src_lin = [
-          srgb_to_linear_f(src.r),
-          srgb_to_linear_f(src.g),
-          srgb_to_linear_f(src.b),
-        ];
-        let want_lin = [
-          (src_lin[0] + e[0]).clamp(0.0, 1.0),
-          (src_lin[1] + e[1]).clamp(0.0, 1.0),
-          (src_lin[2] + e[2]).clamp(0.0, 1.0),
-        ];
-        // Re-encode the linear target to sRGB8 so perceptual selection AND the residual /
-        // banding signal stay in the same space the palette and `dist2` thresholds are
-        // defined in. `linear_to_srgb8` is the exact inverse at zero error, so a clean
-        // (`e == 0`) pixel re-encodes to `src` and flats stay byte-identical to a plain
-        // sRGB remap.
-        let want = RGBA8 {
-          r: linear_to_srgb8(want_lin[0]),
-          g: linear_to_srgb8(want_lin[1]),
-          b: linear_to_srgb8(want_lin[2]),
-          a: clamp_u8(src.a as f32 + dither_clamp_err(e[3])),
-        };
-        // PERCEPTUAL index selection (cached palette Labs; one query `rgb_to_oklab`). The
-        // exclusion of the transparent slot keys on the RAW SOURCE pixel's visibility
-        // (`px[base].a > 0`), NOT on the dither-adjusted `want.a`: a visible source pixel
-        // can accumulate negative alpha error so `want.a` clamps to 0, and keying on that
-        // would let the pixel vanish into the transparent slot. We key on the same raw
-        // source alpha the quantize_pass override uses (`p.a == 0`), so the two agree
-        // exactly. Transparent source pixels (`px[base].a == 0`) never reach here — they
-        // are `continue`d above — so this flag is always `true` in this call; passing it
-        // explicitly documents the invariant and removes any dependence on alpha never
-        // being posterized.
-        // FINAL-REMAP visibility guard keyed on the RAW source alpha `px[base].a` — NOT
-        // the dither-adjusted `want.a`, which can drop below the source: a visible source
-        // pixel must not vanish onto a much-dimmer entry even when its `want.a` clamped low.
-        let idx = soa.nearest(
-          kernel,
-          rgb_to_oklab(want.r, want.g, want.b),
-          want.a,
-          px[base].a > 0,
-          px[base].a,
-        );
-        // Populate the run memo only under zero inbound error: the stored
-        // selection is then reusable by any later same-`src` zero-error pixel.
-        if e == [0.0; 4] {
-          memo_src = src;
-          memo_want = want;
-          memo_want_lin = want_lin;
-          memo_idx = idx;
-        }
-        (want, want_lin, idx)
+      let e: [f32; 4] = std::array::from_fn(|c| inbound_row[x][c] + forward[c]);
+      let src_lin = [
+        srgb_to_linear_f(r),
+        srgb_to_linear_f(g),
+        srgb_to_linear_f(b),
+        0.0,
+      ];
+      let color_error = [e[0], e[1], e[2], 0.0];
+      let want_lin: [f32; 4] = std::array::from_fn(|c| clamp_unit(src_lin[c] + color_error[c]));
+      // Re-encode the linear target to sRGB8 so perceptual selection AND the residual /
+      // banding signal stay in the same space the palette and `dist2` thresholds are
+      // defined in. `linear_to_srgb8` is the exact inverse at zero error, so a clean
+      // (`e == 0`) pixel re-encodes to its source and flats stay byte-identical to a plain
+      // sRGB remap.
+      let want_q16 = want_lin.map(|v| round_non_negative(v * 65535.0) as u32);
+      let want = RGBA8 {
+        r: linear_q16_to_srgb8(want_q16[0]),
+        g: linear_q16_to_srgb8(want_q16[1]),
+        b: linear_q16_to_srgb8(want_q16[2]),
+        a: if OPAQUE {
+          255
+        } else {
+          clamp_u8(a as f32 + dither_clamp_err(e[3]))
+        },
       };
-      indices[base] = idx as u8;
+      // PERCEPTUAL index selection. Both the exclusion of the transparent slot and the
+      // FINAL-REMAP visibility guard key on the RAW SOURCE alpha, NOT on the dither-adjusted
+      // `want.a`: a visible source pixel can accumulate negative alpha error so `want.a`
+      // clamps low (even to 0), and keying on that would let the pixel vanish into the
+      // transparent slot or onto a much-dimmer entry. (Transparent source pixels never reach
+      // here, so the exclusion always applies.)
+      let idx = grid.nearest(want, a);
+      indices[x] = idx as u8;
       let chosen = palette[idx];
 
       // Post-quantization residual: how far the chosen entry is from the target
@@ -3056,84 +2417,69 @@ fn remap_dither(px: &[RGBA8], width: usize, height: usize, palette: &[RGBA8], bi
       // RGB `dist2`: the selective-dither consts are calibrated in `dist2` units and
       // the residual is the RGB reproduction-error / banding signal. `want` is the
       // sRGB encoding of the linear target, so this signal lives in the same space.
-      let resid = dist2(want, chosen) as f32;
+      let resid = if OPAQUE {
+        let d = |x: u8, y: u8| (x as i32 - y as i32) * (x as i32 - y as i32);
+        (d(want.r, chosen.r) + d(want.g, chosen.g) + d(want.b, chosen.b)) as f32
+      } else {
+        dist2(want, chosen) as f32
+      };
 
       // `resid <= DITHER_RESID_LO` ⇒ the residual ramp is exactly 0 (LO < HI is
-      // compile-checked above) ⇒ `strength == 0` ⇒ `err ≡ ±[0;4]` ⇒ the whole
-      // block below is a no-op — `-0.0 != 0.0` is false, so the old `if err != 0`
-      // guard already did nothing. Skipping `dither_source_activity`,
-      // `dither_strength`, `chosen_lin`, and the err computation is therefore
-      // byte-identical: flats and exact palette hits become a fast path.
-      if resid > DITHER_RESID_LO {
-        // Direction-independent local source activity (4-neighborhood of px[]).
-        let activity = dither_source_activity(px, width, height, x, y, src, bits);
-        let strength = dither_strength(resid, activity);
-
-        // Outbound COLOR error to diffuse, in LINEAR LIGHT: the eye spatially integrates
-        // emitted light, so diffusing the linear residual preserves the average DISPLAYED
-        // brightness of a dithered region (diffusing the sRGB delta biases gradients
-        // brighter — the midpoint code is ~22% light, not 50%). Strength damps the error
-        // where the map is clean / on edges (the residual×activity gate is the only
-        // selective lever — no hard dead-zone, which would drop energy and bias flats).
-        //
-        // The THREE color channels are additionally scaled by the source pixel's
-        // visibility `vis = src.a / 255` (premultiplied alpha, Porter-Duff 1984): a
-        // pixel's visible color contribution is color*alpha, so a near-transparent source
-        // must not inject its (invisible) matte RGB into neighbors — including fully-opaque
-        // ones. The ALPHA channel is visibility itself, stays in sRGB units, and is scaled
-        // by strength only (`vis` does not apply to coverage).
-        // `chosen_lin` comes from the precomputed per-palette table: identical f32.
-        let chosen_lin = palette_lin[idx];
-        let vis = src.a as f32 / 255.0;
-        let err = [
-          (want_lin[0] - chosen_lin[0]) * strength * vis,
-          (want_lin[1] - chosen_lin[1]) * strength * vis,
-          (want_lin[2] - chosen_lin[2]) * strength * vis,
-          dither_deadzone(want.a as f32 - chosen.a as f32) * strength,
-        ];
-
-        // Skip diffusion entirely when nothing would propagate. Keeps both error
-        // rows at exactly 0.0 across flat runs (byte-clean flats, no float drift
-        // re-triggering near-threshold dither downstream).
-        if err[0] != 0.0 || err[1] != 0.0 || err[2] != 0.0 || err[3] != 0.0 {
-          // Serpentine neighbor offsets (forward = scan direction).
-          let fwd: isize = if l2r { 1 } else { -1 };
-          // Ostromoukhov: index the coefficient table by the intensity of the
-          // CURRENT `want` pixel — the error-adjusted posterized target. The
-          // published table is indexed by the intensity level of the pixel
-          // being quantized, which here is `want` (source + inbound error,
-          // clamped and re-encoded to sRGB8): 0..=255 guaranteed.
-          let (w_fwd, w_diag, w_down) = OSTROMOUKHOV[ostromoukhov_luma(want)];
-          // Published tuple order (d10, d-11, d01): forward same-row neighbor,
-          // next-row diagonal, next-row straight-down. The diagonal tap points
-          // FORWARD here ((x+fwd, y+1)) rather than the paper's backward
-          // ((x-fwd, y+1)) — the serpentine mirror keeps it in the scan
-          // direction — so `w_diag` lands on the forward diagonal.
-          diffuse(&mut cur, x as isize + fwd, w_fwd, &err);
-          diffuse(&mut next, x as isize + fwd, w_diag, &err);
-          diffuse(&mut next, x as isize, w_down, &err);
-        }
+      // compile-checked above) ⇒ nothing is diffused: flats and exact palette hits are a
+      // fast path.
+      if resid <= DITHER_RESID_LO {
+        outbound_row[x] = diagonal;
+        forward = [0.0; 4];
+        diagonal = [0.0; 4];
+        continue;
       }
+      let strength = dither_strength(resid, edges[x]);
+
+      // Outbound COLOR error to diffuse, in LINEAR LIGHT: the eye spatially integrates
+      // emitted light, so diffusing the linear residual preserves the average DISPLAYED
+      // brightness of a dithered region (diffusing the sRGB delta biases gradients
+      // brighter — the midpoint code is ~22% light, not 50%). Strength damps the error
+      // where the map is clean / on edges (the residual×activity gate is the only
+      // selective lever — no hard dead-zone, which would drop energy and bias flats).
+      //
+      // The THREE color channels are additionally scaled by the source pixel's
+      // visibility `vis = a / 255` (premultiplied alpha, Porter-Duff 1984): a
+      // pixel's visible color contribution is color*alpha, so a near-transparent source
+      // must not inject its (invisible) matte RGB into neighbors — including fully-opaque
+      // ones. The ALPHA channel is visibility itself, stays in sRGB units, and is scaled
+      // by strength only (`vis` does not apply to coverage).
+      let chosen_lin = palette_lin[idx];
+      let mut err: [f32; 4] = std::array::from_fn(|c| (want_lin[c] - chosen_lin[c]) * strength);
+      if !OPAQUE {
+        let vis = a as f32 / 255.0;
+        err = err.map(|v| v * vis);
+        err[3] = dither_deadzone(want.a as f32 - chosen.a as f32) * strength;
+      }
+
+      // Ostromoukhov: index the coefficient table by the intensity of the
+      // CURRENT `want` pixel — the error-adjusted posterized target. The
+      // published table is indexed by the intensity level of the pixel
+      // being quantized, which here is `want` (source + inbound error,
+      // clamped and re-encoded to sRGB8): 0..=255 guaranteed.
+      //
+      // Published tuple order (d10, d-11, d01): forward same-row neighbor,
+      // next-row diagonal, next-row straight-down. The diagonal tap points
+      // FORWARD here ((x+fwd, y+1)) rather than the paper's backward
+      // ((x-fwd, y+1)) — the serpentine mirror keeps it in the scan
+      // direction — so `w_diag` lands on the forward diagonal.
+      let (w_fwd, w_diag, w_down) = OSTROMOUKHOV[ostromoukhov_luma(want) & 255];
+      outbound_row[x] = std::array::from_fn(|c| diagonal[c] + err[c] * w_down);
+      forward = err.map(|v| v * w_fwd);
+      diagonal = err.map(|v| v * w_diag);
     }
-    std::mem::swap(&mut cur, &mut next);
+    std::mem::swap(&mut inbound, &mut outbound);
   }
-  indices
 }
 
-#[inline]
+/// `v` rounded to nearest and clamped to a byte.
+#[inline(always)]
 fn clamp_u8(v: f32) -> u8 {
-  v.round().clamp(0.0, 255.0) as u8
-}
-
-#[inline]
-fn diffuse(row: &mut [[f32; 4]], x: isize, factor: f32, err: &[f32; 4]) {
-  if x < 0 || x as usize >= row.len() {
-    return;
-  }
-  let cell = &mut row[x as usize];
-  for k in 0..4 {
-    cell[k] += err[k] * factor;
-  }
+  round_non_negative(v.clamp(0.0, 255.0)) as u8
 }
 
 /// Divisor inside the quality curve `100 / (1 + rmse / D)`, calibrated to the
@@ -3202,73 +2548,36 @@ const QUALITY_RMSE_DIVISOR: f64 = 2048.0;
 /// transparent canvas; counting them would dilute the visible-region error and
 /// let a badly-quantized icon pass the gate. An all-transparent image has no
 /// entries and is lossless, so it scores 100.
-fn quality_score(entries: &[ColorCount], palette: &[RGBA8]) -> u8 {
-  let soa = PaletteOkLabSoa::from_palette(palette);
-  let kernel = quantize_simd::detect();
-  // Sharded: each shard returns a `(sum_err, n, lossless)` triple over its
-  // contiguous entry range; the partials merge in shard order via saturating
-  // `u64` add and `&&` — associative and commutative, so the merged triple is
-  // identical for ANY shard count and the serial loop is the T == 1 case of
-  // this body.
-  let shards = shard_count(entries.len(), PAR_MIN_ENTRIES);
-  let partials = shard_reduce(entries.len(), shards, |s, e| {
-    let mut sum_err = 0u64;
-    let mut n = 0u64;
-    // Exact-lossless flag: stays true only while every visible posterized color
-    // resolves to a BYTE-IDENTICAL palette entry. `pdist_oklab` cannot see that
-    // distinction on its own: two DIFFERENT RGBA8 colors can share one fixed-point
-    // OkLab (or differ only where `de·wa/510` truncates), so a genuinely lossy remap
-    // could accumulate zero error and would otherwise report 100. Equality here is
-    // exact (no float, no metric), so the score==100 verdict means true
-    // byte-identity. AND-ing shard flags in any order gives the same verdict.
-    let mut lossless = true;
-    for entry in &entries[s..e] {
-      let c = entry.color;
-      let qoklab = rgb_to_oklab(c.r, c.g, c.b);
-      // Palette-fidelity argmin: `guard = c.a` selects the entry the final
-      // remaps actually emit for this source color (posterization never
-      // touches alpha, so `c.a` IS the raw source alpha both remaps key on);
-      // transparent slot skipped for visible colors (`c.a > 0` for every
-      // entry — kept explicit to pin the invariant that no visible color is
-      // scored against the reserved slot). The scored distance below remains
-      // pure `pdist` — the guard chooses the entry, it is not added to `d`.
-      let idx = soa.nearest(kernel, qoklab, c.a, c.a > 0, c.a);
-      if palette[idx] != c {
-        lossless = false;
-      }
-      // `pdist_oklab` is a sum of non-negative terms; `.max(0)` is the same
-      // defensive clamp `kmeans_objective` uses before widening.
-      let d = pdist_oklab(qoklab, c.a, soa.labs[idx], soa.alpha[idx]).max(0) as u64;
-      // count·d saturates only for a >4-gigapixel single-color image —
-      // saturate rather than wrap (the score floors at 0 there anyway), so the
-      // accumulation stays deterministic on pathological inputs. For any real
-      // image Σ count·d ≤ 2^33·1.07e9 ≈ 9.2e18 fits `u64`, and stays ≪ 2^53
-      // (the f64-exact bound) for any image where quality is meaningful.
-      sum_err = sum_err.saturating_add(entry.count.saturating_mul(d));
-      n += entry.count;
-    }
-    (sum_err, n, lossless)
-  });
-  let mut sum_err = 0u64;
-  let mut n = 0u64;
-  let mut lossless = true;
-  for (se, nn, ll) in partials {
-    sum_err = sum_err.saturating_add(se);
-    n += nn;
-    lossless &= ll;
-  }
+///
+/// `assignment` and `error` are [`EntrySet::remap`]'s result for `palette`.
+fn quality_score(entries: &[ColorCount], palette: &[RGBA8], assignment: &[u8], error: u128) -> u8 {
+  let n: u64 = entries.iter().map(|e| e.count).sum();
   if n == 0 {
     return 100;
   }
-  // sum_err < 2^53 for every real input (see above), so this one-shot f64
-  // conversion is exact — identical to a per-element `as f64` accumulation.
-  let mse = sum_err as f64 / n as f64;
-  // Only declare a perfect 100 when every visible posterized color resolves to a
-  // byte-identical palette entry — the exact `lossless` flag, not `mse <= 0.0`
-  // alone (a fixed-point OkLab collision could zero a real difference).
-  if mse <= 0.0 && lossless {
+  // Exact-lossless check: does every visible posterized color resolve to a
+  // BYTE-IDENTICAL palette entry? `pdist` cannot see that distinction on its own: two
+  // DIFFERENT RGBA8 colors can share one fixed-point OkLab (or differ only where
+  // `de·wa/510` truncates), so a genuinely lossy remap could accumulate zero error and
+  // would otherwise report 100. Equality here is exact (no float, no metric), so the
+  // score==100 verdict means true byte-identity.
+  if error == 0
+    && entries
+      .iter()
+      .zip(assignment)
+      .all(|(e, &i)| palette[i as usize] == e.color)
+  {
     return 100;
   }
+  error_score(n, error)
+}
+
+/// The quality of a lossy remap of `n` visible pixels with total error `error`.
+fn error_score(n: u64, error: u128) -> u8 {
+  // The error is < 2^53 for every real input (Σ count·d ≤ 2^33·1.07e9 bounds it far
+  // above that, but only for images whose quality is 0 anyway), so this one-shot f64
+  // conversion is exact. Pathological inputs saturate at u64::MAX, where the score is 0.
+  let mse = u64::try_from(error).unwrap_or(u64::MAX) as f64 / n as f64;
   let rmse = mse.sqrt();
   // `QUALITY_RMSE_DIVISOR` is calibrated to the pdist unit scale (see its doc).
   // The `.min(99.0)` below guarantees a lossy result can never report 100, so a
@@ -3279,13 +2588,18 @@ fn quality_score(entries: &[ColorCount], palette: &[RGBA8]) -> u8 {
 }
 
 /// Sorts the palette by packed RGBA and rewrites indices to match, so output
-/// bytes are identical across runs regardless of `HashMap` iteration order.
+/// bytes are identical across runs.
 fn canonicalize(palette: Vec<RGBA8>, indices: &mut [u8]) -> Vec<RGBA8> {
+  if palette.is_sorted_by_key(|&c| alpha_first_key(c)) {
+    // Always the case for an opaque palette: the caller sorted it by `packed`, which is
+    // the same order when every alpha is equal.
+    return palette;
+  }
   let n = palette.len();
   let mut order: Vec<usize> = (0..n).collect();
   order.sort_by_key(|&i| alpha_first_key(palette[i]));
   // old index -> new index
-  let mut remap = vec![0u8; n];
+  let mut remap = [0u8; MAX_PALETTE];
   let mut sorted = Vec::with_capacity(n);
   for (new_i, &old_i) in order.iter().enumerate() {
     remap[old_i] = new_i as u8;
@@ -3342,6 +2656,11 @@ struct PassInput<'a> {
   height: usize,
   has_transparent: bool,
   bits: u8,
+  /// Pixel color -> position in `entries`.
+  colors: ColorLookup,
+  /// The colors of `entries` (and of `cluster`, which has the same ones in the same order)
+  /// arranged for nearest-palette-entry assignment.
+  set: EntrySet,
   /// Distinct VISIBLE (`a > 0`) colors with their TRUE pixel populations,
   /// sorted by `packed`. Used ONLY where real population semantics matter —
   /// [`quality_score`]'s coverage denominator. Clustering reads `cluster`.
@@ -3364,15 +2683,41 @@ struct PassInput<'a> {
   true_counts: Option<FastMap<u32, u64>>,
 }
 
-/// Runs the full quantization pipeline for a fixed `max_colors`, returning the
-/// palette, indices, and achieved quality. Internal helper; the public entry
-/// point [`quantize_rgba`] wraps this with the retry policy.
-fn quantize_pass(
-  input: &PassInput,
-  max_colors: usize,
-  kmeans_iters: u8,
-  dither: bool,
-) -> QuantizeOutput {
+/// A finished palette and its quality, before any pixel is mapped to it.
+///
+/// Quality is a property of the palette (see [`quality_score`]), so the retry and the
+/// merge-down decide between palettes first and only the winner is remapped — a dither costs
+/// about as much as fitting a whole palette.
+struct Fit {
+  /// The order the remaps search. It decides ties, so it is part of the output.
+  palette: Vec<RGBA8>,
+  /// The same colors in output order.
+  canonical: Vec<RGBA8>,
+  /// The nearest entry of `canonical` for every entry of the input.
+  assignment: Vec<u8>,
+  quality: u8,
+}
+
+impl Fit {
+  /// Scores `palette`'s coverage of the TRUE distinct-color populations (the posterized
+  /// canonical keys — see [`quality_score`]).
+  fn new(input: &PassInput, palette: Vec<RGBA8>) -> Self {
+    let mut canonical = palette.clone();
+    canonical.sort_by_key(|&c| alpha_first_key(c));
+    let (assignment, error) = input.set.remap(&input.entries, &canonical);
+    let quality = quality_score(&input.entries, &canonical, &assignment, error);
+    Fit {
+      palette,
+      canonical,
+      assignment,
+      quality,
+    }
+  }
+}
+
+/// Fits a palette of at most `max_colors` entries to the image. Internal helper; the public
+/// entry point [`quantize_rgba`] wraps this with the retry policy and remaps the pixels.
+fn quantize_pass(input: &PassInput, max_colors: usize, kmeans_iters: u8) -> Fit {
   let PassInput {
     has_transparent, ..
   } = *input;
@@ -3387,7 +2732,11 @@ fn quantize_pass(
     b: 0,
     a: 0,
   };
-  let max_colors = if has_transparent { max_colors.max(2) } else { max_colors };
+  let max_colors = if has_transparent {
+    max_colors.max(2)
+  } else {
+    max_colors
+  };
   let reserve = has_transparent;
   let cut_colors = if reserve { max_colors - 1 } else { max_colors };
 
@@ -3405,10 +2754,12 @@ fn quantize_pass(
   );
   // k-means must see the uncapped importance weights (never the capped copy)
   // so centroids and D² reseeding reflect the real weighted histogram.
-  kmeans_refine(&mut palette, &input.cluster, kmeans_iters);
-  // Bounded split–merge escapes Lloyd local optima; `kmeans_iters` bounds the
-  // rounds (0 → skipped entirely, keeping the max-speed path byte-identical).
-  split_merge_refine(&mut palette, &input.cluster, kmeans_iters);
+  if kmeans_iters > 0 {
+    let mut clusters = Clusters::new(&input.set, &input.cluster);
+    kmeans_refine(&mut palette, &mut clusters, kmeans_iters);
+    // Bounded split–merge escapes Lloyd local optima; `kmeans_iters` bounds the rounds.
+    split_merge_refine(&mut palette, &mut clusters, kmeans_iters);
+  }
 
   if reserve {
     // Clustering above only saw a>0 colors, so no centroid is transparent;
@@ -3428,17 +2779,13 @@ fn quantize_pass(
     palette.push(RGBA8::default());
   }
 
-  finish_pass(input, palette, dither)
+  Fit::new(input, palette)
 }
 
-/// The shared post-palette tail of [`quantize_pass`]: remaps every pixel to the
-/// given palette (dithered or nearest), forces fully-transparent source pixels
-/// onto the reserved `a == 0` slot when one exists, canonicalizes palette order
-/// to first-use index order, and scores the palette's coverage of the TRUE
-/// distinct-color populations (the posterized canonical keys — see
-/// [`quality_score`]). [`merge_down`] reuses this verbatim so a merged-down
-/// output is post-processed identically to a first-pass one.
-fn finish_pass(input: &PassInput, palette: Vec<RGBA8>, dither: bool) -> QuantizeOutput {
+/// Maps every pixel to the fitted palette (dithered or nearest), forces fully-transparent
+/// source pixels onto the reserved `a == 0` slot when one exists, and puts the palette in its
+/// output order.
+fn finish_pass(input: &PassInput, fit: Fit, dither: bool) -> QuantizeOutput {
   let PassInput {
     px,
     width,
@@ -3446,29 +2793,38 @@ fn finish_pass(input: &PassInput, palette: Vec<RGBA8>, dither: bool) -> Quantize
     bits,
     ..
   } = *input;
+  let palette = fit.palette;
+  let transparent = palette.iter().position(|c| c.a == 0);
   let mut indices = if dither {
-    remap_dither(px, width, height, &palette, bits)
-  } else {
-    remap_nearest(px, &palette, bits)
-  };
-
-  // Force fully-transparent source pixels onto the exact transparent slot so
-  // dithering never bleeds color into transparent regions.
-  if let Some(tidx) = palette.iter().position(|c| c.a == 0) {
-    for (i, &p) in px.iter().enumerate() {
-      if p.a == 0 {
-        indices[i] = tidx as u8;
+    let mut indices = remap_dither(px, width, height, &palette, bits);
+    // Force fully-transparent source pixels onto the exact transparent slot so
+    // dithering never bleeds color into transparent regions.
+    if let Some(tidx) = transparent {
+      for (index, p) in indices.iter_mut().zip(px) {
+        if p.a == 0 {
+          *index = tidx as u8;
+        }
       }
     }
-  }
-
+    indices
+  } else {
+    // Ties between equidistant entries resolve by index, so the fit's assignment only
+    // applies if the search order is the output order.
+    let assignment = if palette == fit.canonical {
+      fit.assignment
+    } else {
+      input.set.remap(&input.entries, &palette).0
+    };
+    let transparent = transparent.unwrap_or(0) as u8;
+    remap_nearest(px, bits, &input.colors, &assignment, transparent)
+  };
   let palette = canonicalize(palette, &mut indices);
-  let quality = quality_score(&input.entries, &palette);
+  debug_assert_eq!(palette, fit.canonical);
 
   QuantizeOutput {
     palette,
     indices,
-    quality,
+    quality: fit.quality,
   }
 }
 
@@ -3491,14 +2847,13 @@ const MAX_MERGE_DOWN: usize = 8;
 /// Determinism: all scoring is exact integer math (`u128` costs), the pair
 /// scan is ascending `i < j` with strict `<` on cost so ties take the lowest
 /// `(i, j)` lexicographically, and member assignment is the deterministic
-/// [`PaletteOkLabSoa::nearest`] argmin. The reserved `a == 0` slot is never a
+/// [`Clusters::assign`] argmin. The reserved `a == 0` slot is never a
 /// merge candidate (merging it would break lossless transparency); dead slots
-/// (`w == 0`) merge free. The final indices are RECOMPUTED wholesale via
-/// [`finish_pass`] — never patched.
-fn merge_down(input: &PassInput, out: QuantizeOutput, cfg: &QuantizeConfig) -> QuantizeOutput {
-  let kernel = quantize_simd::detect();
-  let mut palette = out.palette.clone();
+/// (`w == 0`) merge free.
+fn merge_down(input: &PassInput, fit: Fit, cfg: &QuantizeConfig) -> Fit {
+  let mut palette = fit.canonical.clone();
   let mut merged_any = false;
+  let mut clusters = Clusters::new(&input.set, &input.entries);
 
   for _ in 0..MAX_MERGE_DOWN {
     // Candidate slots: never the reserved transparent entry.
@@ -3507,63 +2862,30 @@ fn merge_down(input: &PassInput, out: QuantizeOutput, cfg: &QuantizeConfig) -> Q
       break;
     }
 
-    // Assign every true-population entry to its nearest slot and accumulate
-    // per-slot Oklab/alpha moments (the k-means update's accumulator shape).
-    let soa = PaletteOkLabSoa::from_palette(&palette);
-    let n = palette.len();
-    let mut w = vec![0u64; n];
-    let mut sl = vec![0i128; n];
-    let mut sca = vec![0i128; n];
-    let mut scb = vec![0i128; n];
-    let mut sa = vec![0u64; n];
-    for e in &input.entries {
-      let q = rgb_to_oklab(e.color.r, e.color.g, e.color.b);
-      let idx = soa.nearest(kernel, q, e.color.a, e.color.a > 0, 0);
-      let c = e.count as i128;
-      w[idx] += e.count;
-      sl[idx] += q.l as i128 * c;
-      sca[idx] += q.a as i128 * c;
-      scb[idx] += q.b as i128 * c;
-      sa[idx] += e.color.a as u64 * e.count;
-    }
+    // Assign every true-population entry to its nearest slot; the per-slot moments are
+    // what the k-means update uses.
+    clusters.assign(&palette);
 
-    // Cheapest pair under the Ward-style count-weighted merge cost; strict `<`
-    // on an ascending (i, j) scan keeps the lowest lexicographic pair on ties.
-    let mut best: Option<(u128, usize, usize)> = None;
-    for (ii, &i) in cand_idx.iter().enumerate() {
-      for &j in &cand_idx[ii + 1..] {
-        let d = pdist_oklab(soa.labs[i], palette[i].a, soa.labs[j], palette[j].a).max(0) as u128;
-        let wi = w[i] as u128;
-        let wj = w[j] as u128;
-        // wi+wj == 0 means both slots are dead — the merged color is
-        // unobservable, so cost 0 (they're the cheapest possible merge).
-        let cost = if wi + wj == 0 {
-          0
-        } else {
-          ward_merge_cost(wi, wj, d)
-        };
-        if best.is_none_or(|(bc, _, _)| cost < bc) {
-          best = Some((cost, i, j));
-        }
-      }
-    }
-    let Some((_, i, j)) = best else { break };
+    // Cheapest pair under the Ward-style count-weighted merge cost.
+    let weight = |i: usize| clusters.moments(i).weight;
+    let Some((i, j)) = cheapest_merge(&cand_idx, &palette, &clusters.labs, weight) else {
+      break;
+    };
 
     // Merged centroid = union member moments (the k-means update form).
-    let wsum = w[i] + w[j];
-    let merged = if wsum == 0 {
+    let (x, y) = (clusters.moments(i), clusters.moments(j));
+    let union = index::Moments {
+      lab: std::array::from_fn(|c| x.lab[c] + y.lab[c]),
+      alpha: x.alpha + y.alpha,
+      weight: x.weight + y.weight,
+      sse: 0,
+    };
+    let merged = if union.weight == 0 {
       // Both slots are dead: the merged color is unobservable, so keep the
       // lower-indexed one for determinism.
       palette[i]
     } else {
-      let n128 = wsum as i128;
-      let (r, g, b) = oklab_to_rgb8(OkLab {
-        l: idiv_round(sl[i] + sl[j], n128) as i32,
-        a: idiv_round(sca[i] + sca[j], n128) as i32,
-        b: idiv_round(scb[i] + scb[j], n128) as i32,
-      });
-      let a = ((sa[i] + sa[j] + wsum / 2) / wsum) as u8;
-      RGBA8 { r, g, b, a }
+      moment_centroid(&union)
     };
 
     let mut cand = palette.clone();
@@ -3572,7 +2894,7 @@ fn merge_down(input: &PassInput, out: QuantizeOutput, cfg: &QuantizeConfig) -> Q
 
     // Keep the merge only while the scored palette still clears the caller's
     // `min_quality` gate with a 2-point margin (all-integer decision).
-    let q = quality_score(&input.entries, &cand);
+    let q = merged_quality(input, &mut clusters, &cand);
     if (q as u32) < cfg.min_quality as u32 + 2 {
       break;
     }
@@ -3580,10 +2902,27 @@ fn merge_down(input: &PassInput, out: QuantizeOutput, cfg: &QuantizeConfig) -> Q
     merged_any = true;
   }
 
-  if !merged_any {
-    return out;
+  if merged_any {
+    Fit::new(input, palette)
+  } else {
+    fit
   }
-  finish_pass(input, palette, cfg.dither)
+}
+
+/// [`quality_score`] of a [`merge_down`] candidate.
+fn merged_quality(input: &PassInput, clusters: &mut Clusters, palette: &[RGBA8]) -> u8 {
+  // Without translucency the visibility guard is zero for every eligible entry, so the
+  // clustering assignment is the remap and its objective the remap's error. The next merge
+  // step needs that same assignment, which makes the score free.
+  if input.set.all_opaque() && palette.iter().all(|c| matches!(c.a, 0 | 255)) {
+    clusters.assign(palette);
+    let error = clusters.objective();
+    if error > 0 {
+      return error_score(input.entries.iter().map(|e| e.count).sum(), error);
+    }
+  }
+  let (assignment, error) = input.set.remap(&input.entries, palette);
+  quality_score(&input.entries, palette, &assignment, error)
 }
 
 /// Quantizes an RGBA image to an 8-bit indexed palette.
@@ -3608,27 +2947,40 @@ pub fn quantize_rgba(
   // public API path already clamps in `from_options`; this protects direct
   // `QuantizeConfig` constructors (e.g. benches) identically.
   let bits = cfg.posterization.min(7);
-  let hist = build_histogram(px, bits);
   let max_colors = (cfg.max_colors as usize).clamp(1, MAX_PALETTE);
+  let hist = Histogram::build(px, width, height, bits, max_colors);
+  let has_transparent = hist.has_transparent();
+  let distinct = hist.distinct();
+
+  // Every visible (`a > 0`) color in packed order. Clustering must see VISIBLE colors only:
+  // fully-transparent pixels all collapse to a single (0,0,0,0) "don't care" matte; feeding
+  // that (often huge) count into median-cut / k-means wastes palette budget on an invisible
+  // color and can round a shared cluster's centroid to a==0 with nonzero RGB — a spurious
+  // transparent entry that would displace the exact slot reserved in `quantize_pass`.
+  // Excluding a==0 here guarantees every centroid keeps a>=1.
+  let (visible, colors) = hist.into_sorted();
+  let color_of = |key: u32| {
+    let [r, g, b, a] = key.to_be_bytes();
+    RGBA8 { r, g, b, a }
+  };
 
   // ---- Fast path: already fits in the palette (lossless). ----
-  if hist.len() <= max_colors {
-    let mut palette: Vec<RGBA8> = hist.keys().copied().collect();
+  if distinct <= max_colors {
+    let mut palette: Vec<RGBA8> = visible.iter().map(|c| color_of(c.key)).collect();
+    if has_transparent {
+      palette.push(RGBA8::default());
+    }
     palette.sort_by_key(|c| alpha_first_key(*c));
-    // Direct exact lookup for every (posterized) pixel. Probe-only map (never
-    // iterated into output), so the fast hasher keeps bytes identical.
-    let mut lut: FastMap<RGBA8, u8> =
-      FastMap::with_capacity_and_hasher(palette.len(), BuildHasherDefault::<FastHasher>::default());
-    for (i, &c) in palette.iter().enumerate() {
-      lut.insert(c, i as u8);
-    }
-    let mut indices = Vec::with_capacity(px.len());
-    for &p in px {
-      let key = canonical_key(p, bits);
-      // Posterization is applied identically when building the histogram, so
-      // every key is guaranteed present.
-      indices.push(*lut.get(&key).unwrap_or(&0));
-    }
+    // Direct exact lookup for every (posterized) pixel. The transparent color, if present,
+    // sorts first.
+    let index: Vec<u8> = visible
+      .iter()
+      .map(|c| {
+        let key = alpha_first_key(color_of(c.key));
+        palette.partition_point(|&p| alpha_first_key(p) < key) as u8
+      })
+      .collect();
+    let indices = remap_nearest(px, bits, &colors, &index, 0);
     return QuantizeOutput {
       palette,
       indices,
@@ -3636,28 +2988,18 @@ pub fn quantize_rgba(
     };
   }
 
-  let has_transparent = hist.keys().any(|c| c.a == 0);
-
   // ---- Pass-invariant prep, shared by the first pass AND the 256-color retry
   // (these depend only on `px`/`bits`, never on `max_colors`). ----
 
-  // Cluster over VISIBLE colors only. Fully-transparent pixels all collapse to
-  // a single (0,0,0,0) "don't care" matte; feeding that (often huge) count into
-  // median-cut / k-means wastes palette budget on an invisible color and can
-  // round a shared cluster's centroid to a==0 with nonzero RGB — a spurious
-  // transparent entry that would displace the exact slot reserved in
-  // `quantize_pass`. Excluding a==0 here guarantees every centroid keeps a>=1.
-  let entries: Vec<ColorCount> = {
-    let mut v: Vec<ColorCount> = hist
-      .iter()
-      .filter(|(c, _)| c.a > 0)
-      .map(|(&color, &count)| ColorCount { color, count })
-      .collect();
-    v.sort_by_key(|e| packed(e.color));
-    v
-  };
+  let entries: Vec<ColorCount> = visible
+    .iter()
+    .map(|c| ColorCount {
+      color: color_of(c.key),
+      count: c.count,
+    })
+    .collect();
 
-  // Importance-weighted clustering histogram: one O(P) pre-pass computes each
+  // Importance-weighted clustering histogram: `Histogram::build` computes each
   // visible pixel's local source activity (the same signal the dither's edge
   // suppressor uses) and folds its importance weight into its canonical color's
   // bucket. An entry's clustering count is `Σ w_i / 256` — flat-area pixels
@@ -3666,19 +3008,15 @@ pub fn quantize_rgba(
   // distinct color present (a lone edge pixel can never round to zero weight
   // and vanish from clustering). `entries` keeps TRUE populations for
   // `quality_score`; only clustering reads `cluster`.
-  let importance = build_importance(px, width, height, bits);
-  let cluster: Vec<ColorCount> = entries
+  let cluster: Vec<ColorCount> = visible
     .iter()
-    .map(|e| {
-      // Every visible entry has at least one contributing pixel, so the map
-      // always holds the key; `unwrap_or(0)` is just totality.
-      let w = *importance.get(&e.color).unwrap_or(&0);
-      ColorCount {
-        color: e.color,
-        count: (w / IMPORTANCE_FULL as u64).max(1),
-      }
+    .map(|c| ColorCount {
+      color: color_of(c.key),
+      count: (c.weight / IMPORTANCE_FULL as u64).max(1),
     })
     .collect();
+  drop(visible);
+  let set = EntrySet::new(&entries);
 
   // Proportionally pre-scale the total CLUSTERING weight so the Wu split's
   // exact-integer SSE moments (`red_num ~ 2^19 · N^4`, formed in i128) stay
@@ -3715,6 +3053,8 @@ pub fn quantize_rgba(
     height,
     has_transparent,
     bits,
+    colors,
+    set,
     entries,
     cluster,
     split_entries,
@@ -3722,104 +3062,322 @@ pub fn quantize_rgba(
   };
 
   // ---- First pass at the requested palette size. ----
-  let first = quantize_pass(&input, max_colors, cfg.kmeans_iters, cfg.dither);
+  let mut fit = quantize_pass(&input, max_colors, cfg.kmeans_iters);
 
   // ---- Retry once at full 256 colors if we fell short. ----
-  if first.quality < cfg.min_quality && max_colors < MAX_PALETTE {
-    let retry = quantize_pass(
-      &input,
-      MAX_PALETTE,
-      cfg.kmeans_iters.saturating_add(1),
-      cfg.dither,
-    );
-    if retry.quality >= first.quality {
-      // No merge-down on the retried 256-color pass: it was forced UP to the
-      // cap by a failing first pass, so shrinking it would just oscillate
-      // (merge → gate → retry) on a later call.
-      return retry;
+  let mut retried = false;
+  if fit.quality < cfg.min_quality && max_colors < MAX_PALETTE {
+    let retry = quantize_pass(&input, MAX_PALETTE, cfg.kmeans_iters.saturating_add(1));
+    if retry.quality >= fit.quality {
+      fit = retry;
+      retried = true;
     }
   }
 
   // ---- Merge-down (ramp-sized palettes only; the gate must have passed). ----
-  if cfg.merge_down && first.quality >= cfg.min_quality {
-    return merge_down(&input, first, cfg);
+  // Never on the retried 256-color pass: it was forced UP to the cap by a failing first
+  // pass, so shrinking it would just oscillate (merge → gate → retry) on a later call.
+  if cfg.merge_down && !retried && fit.quality >= cfg.min_quality {
+    fit = merge_down(&input, fit, cfg);
   }
 
-  first
+  finish_pass(&input, fit, cfg.dither)
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::quantize_simd::test_override::for_each_level;
+  use std::collections::HashMap;
 
-  /// The SoA opaque fast path (scalar kernel) must return the SAME index as the general
-  /// [`nearest_oklab`] for any fully-opaque palette + opaque query, because the perceptual
-  /// metric provably collapses to `dl²+da²+db²` there (`wa/510 == 1`, alpha term 0, both
-  /// penalties 0). This is the equivalence the golden pins depend on; the per-ISA SIMD
-  /// phases extend it (`quantize_simd::tests`) by swapping the scalar kernel for each
-  /// intrinsic. Sweeps palette sizes 1..=80 to exercise short and long scans.
-  #[test]
-  fn opaque_fast_path_equals_general() {
-    let mut seed: u64 = 0x1234_5678_9abc_def0;
-    let mut next = || {
-      seed = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-      (seed >> 33) as u32
+  // ---- The pipeline stages with plain inputs: each builds the index structures the
+  // production callers share between stages. ----
+
+  fn kmeans_refine(palette: &mut [RGBA8], entries: &[ColorCount], iters: u8) {
+    let set = EntrySet::new(entries);
+    super::kmeans_refine(palette, &mut Clusters::new(&set, entries), iters);
+  }
+
+  fn split_merge_refine(palette: &mut [RGBA8], entries: &[ColorCount], iters: u8) {
+    let set = EntrySet::new(entries);
+    super::split_merge_refine(palette, &mut Clusters::new(&set, entries), iters);
+  }
+
+  fn quality_score(entries: &[ColorCount], palette: &[RGBA8]) -> u8 {
+    let (assignment, error) = EntrySet::new(entries).remap(entries, palette);
+    super::quality_score(entries, palette, &assignment, error)
+  }
+
+  /// All-visible pixels only: a transparent one needs the caller's reserved slot.
+  fn remap_nearest(px: &[RGBA8], palette: &[RGBA8], bits: u8) -> Vec<u8> {
+    let (visible, colors) = Histogram::build(px, px.len(), 1, bits, 0).into_sorted();
+    let entries: Vec<ColorCount> = visible
+      .iter()
+      .map(|c| ColorCount {
+        color: unpack(c.key),
+        count: c.count,
+      })
+      .collect();
+    let (assignment, _) = EntrySet::new(&entries).remap(&entries, palette);
+    super::remap_nearest(px, bits, &colors, &assignment, 0)
+  }
+
+  fn dither_strength(resid: f32, activity: f32) -> f32 {
+    super::dither_strength(resid, dither_edge_factor(activity))
+  }
+
+  fn unpack(key: u32) -> RGBA8 {
+    let [r, g, b, a] = key.to_be_bytes();
+    RGBA8 { r, g, b, a }
+  }
+
+  // ---- Straightforward references for what production computes incrementally, in bulk, or
+  // through an index. ----
+
+  /// Distinct canonical colors and their populations, the transparent one included.
+  fn build_histogram(px: &[RGBA8], bits: u8) -> HashMap<RGBA8, u64> {
+    let mut hist = HashMap::new();
+    for &p in px {
+      *hist.entry(canonical_key(p, bits)).or_insert(0) += 1;
+    }
+    hist
+  }
+
+  /// `Σ importance_weight` of every visible canonical color.
+  fn build_importance(px: &[RGBA8], w: usize, h: usize, bits: u8) -> HashMap<RGBA8, u64> {
+    let mut sums = HashMap::new();
+    for (i, &p) in px.iter().enumerate().filter(|(_, p)| p.a > 0) {
+      let key = canonical_key(p, bits);
+      let act = source_activity(px, w, h, i % w, i / w, key, bits);
+      *sums.entry(key).or_insert(0) += importance_weight(act);
+    }
+    sums
+  }
+
+  /// The k-means objective `Σ count·pdist(entry, nearest palette entry)`.
+  fn kmeans_objective(
+    palette: &[RGBA8],
+    entries: &[ColorCount],
+    entry_oklabs: &[OkLab],
+    entry_alphas: &[u8],
+  ) -> u128 {
+    let labs = palette_oklabs(palette);
+    let alphas: Vec<u8> = palette.iter().map(|p| p.a).collect();
+    let of_entry = |((e, &q), &qa): ((&ColorCount, &OkLab), &u8)| {
+      let i = nearest_oklab(&labs, &alphas, q, qa, qa > 0, 0);
+      e.count as u128 * pdist_oklab(q, qa, labs[i], alphas[i]) as u128
     };
-    for n in 1..=80usize {
-      let palette: Vec<RGBA8> = (0..n)
-        .map(|_| RGBA8 {
-          r: (next() & 0xff) as u8,
-          g: (next() & 0xff) as u8,
-          b: (next() & 0xff) as u8,
-          a: 255,
-        })
-        .collect();
-      let soa = PaletteOkLabSoa::from_palette(&palette);
-      assert!(soa.all_opaque, "constructed palette must be opaque");
-      for _ in 0..20 {
-        let (r, g, b) = (
-          (next() & 0xff) as u8,
-          (next() & 0xff) as u8,
-          (next() & 0xff) as u8,
-        );
-        let qoklab = rgb_to_oklab(r, g, b);
-        let fast = soa.nearest(OpaqueKernel::Scalar, qoklab, 255, true, 255);
-        let general = nearest_oklab(&soa.labs, &soa.alpha, qoklab, 255, true, 255);
-        assert_eq!(fast, general, "n={n} q=({r},{g},{b})");
+    let queries = entries.iter().zip(entry_oklabs).zip(entry_alphas);
+    queries.map(of_entry).sum()
+  }
+
+  /// Round-to-nearest signed division `n / d` (`d > 0`), ties away from zero.
+  fn idiv_round(n: i128, d: i128) -> i128 {
+    if n >= 0 {
+      (n + d / 2) / d
+    } else {
+      -((-n + d / 2) / d)
+    }
+  }
+
+  /// [`remap_dither`] as a textbook error diffusion: exhaustive nearest search, per-pixel
+  /// activity, and every tap scattered into an error row.
+  fn reference_dither(px: &[RGBA8], w: usize, h: usize, palette: &[RGBA8], bits: u8) -> Vec<u8> {
+    let labs = palette_oklabs(palette);
+    let alphas: Vec<u8> = palette.iter().map(|p| p.a).collect();
+    let linear = |c: RGBA8| [c.r, c.g, c.b].map(srgb_to_linear_f);
+    let mut out = vec![0; px.len()];
+    let mut errors = vec![vec![[0f32; 4]; w]; h + 1];
+    for y in 0..h {
+      for step in 0..w {
+        let (x, forward) = if y % 2 == 0 {
+          (step, step + 1)
+        } else {
+          (w - 1 - step, (w - 1 - step).wrapping_sub(1))
+        };
+        let src = canonical_key(px[y * w + x], bits);
+        if src.a == 0 {
+          continue;
+        }
+        let e = errors[y][x];
+        let lin = linear(src);
+        let target: [f32; 3] = std::array::from_fn(|c| (lin[c] + e[c]).clamp(0.0, 1.0));
+        let [r, g, b] = target.map(crate::lab::linear_to_srgb8);
+        let alpha = src.a as f32 + dither_clamp_err(e[3]);
+        let want = rgba(r, g, b, alpha.round().clamp(0.0, 255.0) as u8);
+        let q = rgb_to_oklab(r, g, b);
+        let i = nearest_oklab(&labs, &alphas, q, want.a, true, src.a);
+        out[y * w + x] = i as u8;
+        let chosen = palette[i];
+        let act = source_activity(px, w, h, x, y, src, bits) as f32;
+        let strength = dither_strength(dist2(want, chosen) as f32, act);
+        let vis = src.a as f32 / 255.0;
+        let chosen_lin = linear(chosen);
+        let mut err = [0f32; 4];
+        for c in 0..3 {
+          err[c] = (target[c] - chosen_lin[c]) * strength * vis;
+        }
+        err[3] = dither_deadzone(want.a as f32 - chosen.a as f32) * strength;
+        let (w_fwd, w_diag, w_down) = OSTROMOUKHOV[ostromoukhov_luma(want)];
+        for (row, column, weight) in [
+          (y, forward, w_fwd),
+          (y + 1, forward, w_diag),
+          (y + 1, x, w_down),
+        ] {
+          if column < w {
+            for c in 0..4 {
+              errors[row][column][c] += err[c] * weight;
+            }
+          }
+        }
+      }
+    }
+    out
+  }
+
+  // ---- Randomized equivalence against the references ----
+
+  /// An image with smooth, noisy, flat and transparent regions. `alpha` picks the alpha of
+  /// the visible pixels from `(rng, x, y)`.
+  fn mixed_image(
+    rng: &mut Lcg,
+    w: usize,
+    h: usize,
+    alpha: impl Fn(&mut Lcg, usize, usize) -> u8,
+  ) -> Vec<RGBA8> {
+    let mut px = Vec::with_capacity(w * h);
+    for y in 0..h {
+      for x in 0..w {
+        let noise = if (x / 11 + y / 7) % 3 == 0 {
+          rng.byte() % 48
+        } else {
+          0
+        };
+        let a = alpha(rng, x, y);
+        px.push(rgba(
+          (x * 255 / w) as u8 ^ noise,
+          (y * 255 / h) as u8,
+          ((x + y) * 2) as u8 ^ (noise >> 1),
+          a,
+        ));
+      }
+    }
+    px
+  }
+
+  type AlphaOf = fn(&mut Lcg, usize, usize) -> u8;
+  const ALPHAS: [AlphaOf; 4] = [
+    |_, _, _| 255,
+    // Sprite: opaque body, soft edge, transparent surroundings.
+    |_, x, _| [0, 0, 70, 180, 255, 255, 255, 254, 129, 3][x / 5 % 10],
+    // Vertical fade.
+    |_, _, y| (y * 6) as u8,
+    |rng, _, _| rng.byte(),
+  ];
+
+  #[test]
+  fn histogram_matches_reference() {
+    let mut rng = Lcg(0x4157_0642);
+    for (case, alpha) in ALPHAS.into_iter().enumerate() {
+      for (w, h) in [(61, 37), (1, 40), (40, 1), (2, 2)] {
+        let px = mixed_image(&mut rng, w, h, alpha);
+        for bits in [0, 2, 4] {
+          let counts = build_histogram(&px, bits);
+          let weights = build_importance(&px, w, h, bits);
+          for_each_level(|level| {
+            // More shards than rows is fine; more colors than `max_colors` or not, too.
+            for (shards, max_colors) in [(1, 0), (3, 0), (64, 5), (1, 40), (1, 1 << 20)] {
+              let label =
+                format!("case {case} {w}x{h} bits {bits} {level:?} {shards}/{max_colors}");
+              let hist =
+                shard_override::with(shards, || Histogram::build(&px, w, h, bits, max_colors));
+              assert_eq!(hist.distinct(), counts.len(), "{label}");
+              assert_eq!(
+                hist.has_transparent(),
+                counts.contains_key(&RGBA8::default()),
+                "{label}"
+              );
+              let weighted = hist.distinct() > max_colors;
+              let (colors, lookup) = hist.into_sorted();
+              assert!(colors.is_sorted_by(|x, y| x.key < y.key), "{label}");
+              for c in &colors {
+                assert_eq!(c.count, counts[&unpack(c.key)], "{label}");
+                let weight = if weighted { weights[&unpack(c.key)] } else { 0 };
+                assert_eq!(c.weight, weight, "{label}");
+              }
+              // The lookup finds the position of every pixel's color.
+              let low: Vec<u8> = (0..colors.len()).map(|i| i as u8).collect();
+              let mut mapped = vec![0; px.len()];
+              lookup.map_pixels(&px, bits, &low, 99, &mut mapped);
+              for (&p, &m) in px.iter().zip(&mapped) {
+                let key = packed(canonical_key(p, bits));
+                let expected = colors.binary_search_by_key(&key, |c| c.key);
+                assert_eq!(m, expected.map_or(99, |i| i as u8), "{label}");
+              }
+            }
+          });
+        }
       }
     }
   }
 
-  /// NEON and forced-scalar must produce byte-identical quantizer output end to end. A
-  /// smooth opaque gradient with many distinct colors forces the lossy remap+dither path
-  /// where the opaque SIMD kernel runs. Proves the kernel is exact AND that the
-  /// `IMAGE_QUANTIZE_SCALAR` fallback path is wired correctly (never-panic / same bytes).
-  #[cfg(target_arch = "aarch64")]
   #[test]
-  fn neon_matches_scalar_end_to_end() {
-    let (w, h) = (48usize, 48usize);
-    let mut px = Vec::with_capacity(w * h);
-    for y in 0..h {
-      for x in 0..w {
-        px.push(RGBA8 {
-          r: (x * 5) as u8,
-          g: (y * 5) as u8,
-          b: ((x + y) * 2) as u8,
-          a: 255,
+  fn dither_matches_reference() {
+    let mut rng = Lcg(0xD17E_0001);
+    for (case, alpha) in ALPHAS.into_iter().enumerate() {
+      for (w, h) in [(57, 43), (1, 9), (9, 1)] {
+        let px = mixed_image(&mut rng, w, h, alpha);
+        for (k, bits) in [(2, 0), (7, 3), (40, 0), (200, 0)] {
+          // Palette colors from the image plus random ones; half the runs keep the
+          // reserved transparent slot, and the opaque case stays fully opaque.
+          let mut palette: Vec<RGBA8> = (0..k)
+            .map(|i| match i % 3 {
+              0 => rgba(rng.byte(), rng.byte(), rng.byte(), 255),
+              _ => px[rng.next_u32() as usize % px.len()],
+            })
+            .filter(|c| c.a > 0)
+            .collect();
+          if case > 0 && k != 7 {
+            palette.push(RGBA8::default());
+          }
+          let expected = reference_dither(&px, w, h, &palette, bits);
+          for_each_level(|level| {
+            let got = remap_dither(&px, w, h, &palette, bits);
+            for (i, p) in px.iter().enumerate().filter(|(_, p)| p.a > 0) {
+              assert_eq!(
+                got[i], expected[i],
+                "case {case} {w}x{h} k {k} {level:?} pixel {i} {p:?}"
+              );
+            }
+          });
+        }
+      }
+    }
+  }
+
+  /// Runtime dispatch must never show in the output: whole runs, every level this host can
+  /// execute (on aarch64 and wasm32 the baseline is the only one).
+  #[test]
+  fn every_simd_level_produces_the_same_output() {
+    let mut rng = Lcg(0x51_3D);
+    let (w, h) = (96, 64);
+    for alpha in ALPHAS {
+      let px = mixed_image(&mut rng, w, h, alpha);
+      for config in [cfg(16, true, 5), cfg(251, true, 5), cfg(200, false, 3)] {
+        let mut baseline: Option<QuantizeOutput> = None;
+        for_each_level(|level| {
+          let out = quantize_rgba(&px, w, h, &config);
+          let first = baseline.get_or_insert_with(|| QuantizeOutput {
+            palette: out.palette.clone(),
+            indices: out.indices.clone(),
+            quality: out.quality,
+          });
+          assert_eq!(out.palette, first.palette, "{level:?}");
+          assert_eq!(out.indices, first.indices, "{level:?}");
+          assert_eq!(out.quality, first.quality, "{level:?}");
         });
       }
     }
-    let config = cfg(16, true, 5);
-    let neon =
-      quantize_simd::test_override::with(OpaqueKernel::Neon, || quantize_rgba(&px, w, h, &config));
-    let scalar = quantize_simd::test_override::with(OpaqueKernel::Scalar, || {
-      quantize_rgba(&px, w, h, &config)
-    });
-    assert_eq!(neon.indices, scalar.indices, "indices differ");
-    assert_eq!(neon.palette, scalar.palette, "palette differs");
-    assert_eq!(neon.quality, scalar.quality, "quality differs");
   }
 
   fn cfg(max_colors: u16, dither: bool, kmeans: u8) -> QuantizeConfig {
@@ -4011,7 +3569,8 @@ mod tests {
   /// count is 1 anyway, so the check stays consistent everywhere.
   #[test]
   fn threshold_engaged_output_matches_serial() {
-    let (w, h) = (512usize, 512usize); // 262144 px == PAR_MIN_PIXELS
+    let (w, h) = (1024usize, 1024usize);
+    assert!(w * h >= PAR_MIN_PIXELS, "must engage the threads");
     let mut px = Vec::with_capacity(w * h);
     for y in 0..h {
       for x in 0..w {
@@ -5263,7 +4822,8 @@ mod tests {
   fn quality_score_scores_the_guarded_remap_pick() {
     let src = rgba(64, 96, 160, 255);
     let palette = [rgba(64, 96, 160, 224), rgba(0, 0, 255, 255)];
-    let soa = PaletteOkLabSoa::from_palette(&palette);
+    let labs = palette_oklabs(&palette);
+    let alphas = palette.map(|p| p.a);
     let q = rgb_to_oklab(src.r, src.g, src.b);
 
     // PROVE-FAIL guard: this palette must actually diverge — the unguarded
@@ -5271,8 +4831,8 @@ mod tests {
     // (what `remap_nearest`/`remap_dither` emit) picks opaque blue. If a future
     // change removes the divergence, this test proves nothing and must be
     // rebuilt.
-    let emitted = soa.nearest(OpaqueKernel::Scalar, q, 255, true, 255);
-    let unguarded = soa.nearest(OpaqueKernel::Scalar, q, 255, true, 0);
+    let emitted = nearest_oklab(&labs, &alphas, q, 255, true, 255);
+    let unguarded = nearest_oklab(&labs, &alphas, q, 255, true, 0);
     assert_eq!(emitted, 1, "guarded remap must emit the opaque blue entry");
     assert_ne!(
       emitted, unguarded,
@@ -5284,7 +4844,7 @@ mod tests {
       color: src,
       count: 100,
     }];
-    let d = pdist_oklab(q, 255, soa.labs[emitted], palette[emitted].a).max(0) as f64;
+    let d = pdist_oklab(q, 255, labs[emitted], palette[emitted].a).max(0) as f64;
     let expected = (100.0 / (1.0 + d.sqrt() / QUALITY_RMSE_DIVISOR))
       .min(99.0)
       .round()
@@ -6029,9 +5589,9 @@ mod tests {
     // transparent neighbor on the right.
     let here = rgba(200, 120, 60, 255);
     let px = vec![here, here, rgba(0, 0, 0, 0)];
-    let act = dither_source_activity(&px, 3, 1, 1, 0, here, 0);
+    let act = source_activity(&px, 3, 1, 1, 0, here, 0);
     assert!(
-      act >= DITHER_EDGE_ACT,
+      act as f32 >= DITHER_EDGE_ACT,
       "a visible pixel beside a fully-transparent neighbor must register as an \
        edge (activity {act} >= DITHER_EDGE_ACT {DITHER_EDGE_ACT}); the alpha \
        discontinuity is a real silhouette edge -- under the old a==0 skip this \
@@ -6042,9 +5602,9 @@ mod tests {
     // a smooth interior: activity 0. This anchors that the edge above comes
     // from the alpha boundary, not the pixel's brightness.
     let interior = vec![here, here, here];
-    let act_interior = dither_source_activity(&interior, 3, 1, 1, 0, here, 0);
+    let act_interior = source_activity(&interior, 3, 1, 1, 0, here, 0);
     assert_eq!(
-      act_interior, 0.0,
+      act_interior, 0,
       "a visible pixel surrounded by the same visible color is a smooth \
        interior (activity 0); got {act_interior}"
     );
@@ -7323,6 +6883,63 @@ mod tests {
     assert_eq!(on.palette, again.palette);
     assert_eq!(on.indices, again.indices);
     assert_eq!(on.quality, again.quality);
+  }
+
+  #[test]
+  fn merged_quality_matches_the_remap_score() {
+    let gray = |v: u8, a: u8| RGBA8 {
+      r: v,
+      g: v,
+      b: v,
+      a,
+    };
+    let slot = gray(0, 0);
+    // Opaque black is nearer to the transparent slot than to white, but neither the
+    // clustering nor the remap may put it there.
+    let palettes = [
+      vec![slot, gray(255, 255)],
+      vec![slot, gray(250, 255)],
+      vec![slot, gray(10, 255), gray(255, 255)],
+      vec![gray(255, 255)],
+      vec![slot, gray(0, 255), gray(255, 255)],
+    ];
+    for whites in 1..200 {
+      let mut px = vec![gray(255, 255); whites];
+      px.extend([gray(0, 255), slot]);
+      let (visible, colors) = Histogram::build(&px, px.len(), 1, 0, 1).into_sorted();
+      let entries: Vec<ColorCount> = visible
+        .iter()
+        .map(|c| {
+          let [r, g, b, a] = c.key.to_be_bytes();
+          ColorCount {
+            color: RGBA8 { r, g, b, a },
+            count: c.count,
+          }
+        })
+        .collect();
+      let input = PassInput {
+        px: &px,
+        width: px.len(),
+        height: 1,
+        has_transparent: true,
+        bits: 0,
+        colors,
+        set: EntrySet::new(&entries),
+        cluster: entries.clone(),
+        entries,
+        split_entries: None,
+        true_counts: None,
+      };
+      for palette in &palettes {
+        let mut clusters = Clusters::new(&input.set, &input.entries);
+        let (assignment, error) = input.set.remap(&input.entries, palette);
+        assert_eq!(
+          merged_quality(&input, &mut clusters, palette),
+          super::quality_score(&input.entries, palette, &assignment, error),
+          "{whites} white pixels, {palette:?}"
+        );
+      }
+    }
   }
 
   #[test]
