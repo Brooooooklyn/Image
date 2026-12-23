@@ -29,9 +29,9 @@ mod lab;
 #[cfg(feature = "binding")]
 pub mod png;
 mod quantize;
-// Runtime-dispatched SIMD kernels for the quantizer's nearest-palette argmin. Not
-// behind `binding` (same as `quantize`/`lab`) so the `--no-default-features` bench
-// core links it. Pure integer math -> byte-identical to the scalar reference.
+// Runtime SIMD dispatch for the quantizer's hot loops. Not behind `binding` (same as
+// `quantize`/`lab`) so the `--no-default-features` bench core links it. Every level runs the
+// same source, so the output is byte-identical.
 mod quantize_simd;
 /// Quantizer core, re-exported solely for the `benches/` CodSpeed micro-benchmarks
 /// (`benches/quantize.rs`). These names are not part of the addon's public API and
