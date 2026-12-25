@@ -53,12 +53,12 @@ export declare class Transformer {
   fastResize(options: FastResizeOptions): this
   /**
    * Performs a Gaussian blur on this image.
-   * `sigma` is a measure of how much to blur by.
+   * `sigma` is a measure of how much to blur by. It must be between 0 and 1000, and 0 means 0.8.
    */
   blur(sigma: number): this
   /**
    * Performs an unsharpen mask on this image.
-   * `sigma` is the amount to blur the image by.
+   * `sigma` is the amount to blur the image by. It must be between 0 and 1000, and 0 means 0.8.
    * `threshold` is a control of how much to sharpen.
    *
    * See <https://en.wikipedia.org/wiki/Unsharp_masking#Digital_unsharp_masking>
@@ -74,7 +74,8 @@ export declare class Transformer {
   adjustContrast(contrast: number): this
   /**
    * Brighten the pixels of this image.
-   * `value` is the amount to brighten each pixel by.
+   * `value` is the amount to brighten each pixel by, as a whole number. White is 255 for 8-bit
+   * images, 65535 for 16-bit images and 1 for float images.
    * Negative values decrease the brightness and positive values increase it.
    */
   brighten(brightness: number): this
