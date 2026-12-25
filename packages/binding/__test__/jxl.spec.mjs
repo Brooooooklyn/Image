@@ -487,6 +487,16 @@ test('PQ/HLG input with alpha keeps its alpha and tone maps the colour like with
   }
 })
 
+test('16-bit gray input with alpha keeps its alpha in AVIF', async (t) => {
+  const avif = await new Transformer(await fixture('graya16-ramp-hlg-lossless.jxl')).avif({ speed: 10, threads: 1 })
+  const { colorType, raw } = await decode(avif)
+  t.is(colorType, JsColorType.Rgba8)
+  t.true(
+    raw.some((value, i) => i % 4 === 3 && value < 128),
+    'the alpha ramp is still there',
+  )
+})
+
 test('gray PQ input stays gray and is tone mapped like RGB', async (t) => {
   // jxl-rs cannot build a usable ICC for gray PQ: through it, 99.9% of the pixels came out white.
   const gray = await decode(await fixture('gray16-ramp-pq-lossless.jxl'))

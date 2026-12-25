@@ -138,7 +138,8 @@ pub(crate) fn encode_avif_inner(
       )
     }
     DynamicImage::ImageLumaA8(img) => {
-      let image: ImageBuffer<Rgb<u8>, _> = img.convert();
+      // Keep the alpha channel (RGBA8, not RGB8) — same reasoning as `ImageRgba16`.
+      let image: ImageBuffer<Rgba<u8>, _> = img.convert();
       let avif_image = image.as_flat_samples();
       encode_image(
         avif_image.as_slice(),
@@ -158,7 +159,8 @@ pub(crate) fn encode_avif_inner(
       )
     }
     DynamicImage::ImageLumaA16(img) => {
-      let image: ImageBuffer<Rgb<u8>, _> = img.convert();
+      // Keep the alpha channel (RGBA8, not RGB8) — same reasoning as `ImageRgba16`.
+      let image: ImageBuffer<Rgba<u8>, _> = img.convert();
       let avif_image = image.as_flat_samples();
       encode_image(
         avif_image.as_slice(),
