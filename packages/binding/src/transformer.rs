@@ -660,22 +660,15 @@ impl ImageTransformArgs {
     mut color: ColorType,
     base_orientation: Option<u16>,
   ) -> Result<(u32, u32, ColorType)> {
-    if matches!(
-      self.resolved_orientation(base_orientation)?,
-      Some(
-        Orientation::MirrorHorizontalAndRotate270Cw
-          | Orientation::Rotate90Cw
-          | Orientation::MirrorHorizontalAndRotate90Cw
-          | Orientation::Rotate270Cw
-      )
-    ) {
+    let exif = self.resolved_orientation(base_orientation)?.map(u16::from);
+    if matches!(exif, Some(5..=8)) {
       std::mem::swap(&mut width, &mut height);
     }
-    let mut resize = |w, h, fit| {
+    let mut resize = |w, h, fit: Option<ResizeFit>| {
       let h = resize_height(width, height, w, h);
-      (width, height) = match fit {
-        Some(ResizeFit::Inside) => crate::utils::resize_dimensions(width, height, w, h, false),
-        _ => (w, h),
+      (width, height) = match fit.unwrap_or_default() {
+        ResizeFit::Inside => crate::utils::resize_dimensions(width, height, w, h, false),
+        ResizeFit::Cover | ResizeFit::Fill => (w, h),
       };
     };
     if let Some(opts) = self.resize {
