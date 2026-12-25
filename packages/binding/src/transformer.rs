@@ -678,24 +678,12 @@ impl ImageTransformArgs {
       (width, height) = output_size(width, height, opts.width, opts.height, opts.fit);
       color = ColorType::Rgba8;
     }
-    if self.grayscale {
-      color = match color {
-        ColorType::Rgb8 => ColorType::L8,
-        ColorType::Rgba8 => ColorType::La8,
-        ColorType::Rgb16 => ColorType::L16,
-        ColorType::Rgba16 => ColorType::La16,
-        // DynamicImage::grayscale keeps float images in RGB/RGBA.
-        other => other,
-      };
-    }
-    if self.opacity.is_some() {
-      color = match color {
-        ColorType::L16 | ColorType::La16 | ColorType::Rgb16 | ColorType::Rgba16 => {
-          ColorType::Rgba16
-        }
-        ColorType::Rgb32F | ColorType::Rgba32F => ColorType::Rgba32F,
-        _ => ColorType::Rgba8,
-      };
+    if self.grayscale || self.opacity.is_some() {
+      // Color conversions depend on the pixel type. Run the same filters on
+      // an empty image so depth and alpha promotion stay in sync with encoding.
+      let mut sample = DynamicImage::new(0, 0, color);
+      apply_filters(&mut sample, self, false);
+      color = sample.color();
     }
     if let Some((x, y, w, h)) = self.crop {
       width = w.min(width.saturating_sub(x));
@@ -791,44 +779,54 @@ fn apply_transforms(
     );
   }
 
-  if args.grayscale {
-    *image = image.grayscale();
-  }
-  // Alpha invariant (#42): the value/color filters must leave alpha untouched so opacity
-  // scales the real transparency, while the SPATIAL filters (`blur`/`unsharpen`/
-  // `filter3x3`) feather alpha on purpose. `invert` (passes `rgba[3]` through) and
-  // `brighten` (`map_with_alpha(|a| a)`) already do; `apply_contrast` and
-  // `apply_huerotate` are depth-aware, alpha-preserving re-implementations of the crate
-  // filters (which otherwise scale/crush alpha as a side effect). Nothing here needs an
-  // alpha snapshot.
-  if args.invert {
-    image.invert();
-  }
-  if let Some(contrast) = args.contrast {
-    apply_contrast(image, contrast);
-  }
-  if let Some(blur) = args.blur {
-    *image = image.blur(blur);
-  }
-  if let Some((sigma, threshold)) = args.unsharpen {
-    *image = image.unsharpen(sigma, threshold);
-  }
-  if let Some(filter) = args.filter3x3 {
-    *image = image.filter3x3(filter.as_ref());
-  }
-  if let Some(brighten) = args.brightness {
-    *image = image.brighten(brighten);
-  }
-  if let Some(hue) = args.huerotate {
-    apply_huerotate(image, hue);
-  }
-  if let Some(factor) = args.opacity {
-    apply_opacity(image, factor);
-  }
+  apply_filters(image, args, true);
   if let Some((x, y, width, height)) = args.crop {
     *image = image.crop_imm(x, y, width, height);
   }
   Ok(())
+}
+
+fn apply_filters(image: &mut DynamicImage, args: &ImageTransformArgs, for_encode: bool) {
+  if args.grayscale {
+    *image = image.grayscale();
+  }
+  if for_encode {
+    // Alpha invariant (#42): the value/color filters must leave alpha untouched so opacity
+    // scales the real transparency, while the SPATIAL filters (`blur`/`unsharpen`/
+    // `filter3x3`) feather alpha on purpose. `invert` (passes `rgba[3]` through) and
+    // `brighten` (`map_with_alpha(|a| a)`) already do; `apply_contrast` and
+    // `apply_huerotate` are depth-aware, alpha-preserving re-implementations of the crate
+    // filters (which otherwise scale/crush alpha as a side effect). Nothing here needs an
+    // alpha snapshot.
+    if args.invert {
+      image.invert();
+    }
+    if let Some(contrast) = args.contrast {
+      apply_contrast(image, contrast);
+    }
+    if let Some(blur) = args.blur {
+      *image = image.blur(blur);
+    }
+    if let Some((sigma, threshold)) = args.unsharpen {
+      *image = image.unsharpen(sigma, threshold);
+    }
+    if let Some(filter) = args.filter3x3 {
+      *image = image.filter3x3(filter.as_ref());
+    }
+    if let Some(brighten) = args.brightness {
+      *image = image.brighten(brighten);
+    }
+    if let Some(hue) = args.huerotate {
+      apply_huerotate(image, hue);
+    }
+  }
+  // Multiply the alpha channel (issue #42), applied AFTER the value filters. The value
+  // filters leave alpha untouched and the spatial filters feather it on purpose, so the
+  // CURRENT alpha is exactly what opacity should scale. Unconditional (not gated on
+  // `for_encode`) so a pending opacity is reflected in `metadata().colorType`.
+  if let Some(factor) = args.opacity {
+    apply_opacity(image, factor);
+  }
 }
 
 pub struct EncodeTask {
@@ -2739,24 +2737,28 @@ mod tests {
         );
       }
       for fit in [ResizeFit::Inside, ResizeFit::Fill, ResizeFit::Cover] {
-        check(
-          ImageTransformArgs {
-            fast_resize: Some(FastResizeOptions {
-              width: 1,
-              height: None, // 7 / 13 truncates to zero before applying fit.
-              fit: Some(fit),
-              filter: None,
-            }),
-            ..Default::default()
-          },
-          None,
-        );
         let resize = Some(ResizeOptions {
           width: 9,
           height: Some(6),
           fit: Some(fit),
           filter: None,
         });
+        let fast = |width| {
+          Some(FastResizeOptions {
+            width,
+            height: None,
+            fit: Some(fit),
+            filter: None,
+          })
+        };
+        // Width 1 makes the inferred height truncate to zero before applying fit.
+        check(
+          ImageTransformArgs {
+            fast_resize: fast(1),
+            ..Default::default()
+          },
+          None,
+        );
         check(
           ImageTransformArgs {
             rotate: true,
@@ -2769,12 +2771,7 @@ mod tests {
           ImageTransformArgs {
             orientation: Some(Orientation::MirrorHorizontal),
             resize,
-            fast_resize: Some(FastResizeOptions {
-              width: 7,
-              height: None,
-              fit: Some(fit),
-              filter: None,
-            }),
+            fast_resize: fast(7),
             grayscale: true,
             crop: Some((1, 1, 99, 99)),
             ..Default::default()
