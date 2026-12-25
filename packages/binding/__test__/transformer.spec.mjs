@@ -261,7 +261,24 @@ test('metadata() reflects chained rotate().resize().crop() in order (#158)', asy
   t.is(meta.height, expected.height)
 })
 
-// Guard: metadata() must compute on a CLONE and never mutate the shared cache,
+test('metadata and metadataSync agree with PNG after chained transforms', async (t) => {
+  const buffer = await fs.readFile(join(ORIENTATION_DIR, 'orientation_6.jpg'))
+  const image = new Transformer(buffer)
+    .rotate()
+    .resize({ width: 31, height: 17, fit: ResizeFit.Inside })
+    .fastResize({ width: 13, fit: ResizeFit.Fill })
+    .grayscale()
+    .opacity(0.5)
+    .crop(1, 1, 50, 50)
+  const meta = await image.metadata(true)
+  t.deepEqual(image.metadataSync(true), meta)
+  const encoded = await roundTripMeta(await image.png())
+  for (const key of ['width', 'height', 'colorType']) {
+    t.is(meta[key], encoded[key])
+  }
+})
+
+// Guard: metadata() must never mutate the shared cache,
 // so a subsequent encode applies the transform exactly once (#158).
 test('metadata() does not mutate cache; encode applies transform once (#158)', async (t) => {
   const transformer = new Transformer(PNG)

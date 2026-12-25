@@ -522,20 +522,12 @@ impl Task for MetadataTask {
     let meta = self
       .dynamic_image
       .get(self.with_exif || self.image_transform_args.rotate)?;
-    let (width, height, color_type) = if self.image_transform_args.changes_dimensions_or_color() {
-      // Compute on a CLONE so the shared, cached `DynamicImage` is never mutated;
-      // a later encode of the same `Transformer` must still apply transforms once.
-      let mut image = meta.image.clone();
-      apply_transforms(
-        &mut image,
-        &self.image_transform_args,
-        meta.orientation,
-        false,
-      )?;
-      (image.width(), image.height(), image.color())
-    } else {
-      (meta.image.width(), meta.image.height(), meta.color_type)
-    };
+    let (width, height, color_type) = self.image_transform_args.output_metadata(
+      meta.image.width(),
+      meta.image.height(),
+      meta.color_type,
+      meta.orientation,
+    )?;
     // Decide the RETURNED EXIF/orientation (#158). Two concerns: (1) a pending
     // rotate forced us to parse EXIF above for swapped dims, but a
     // `with_exif=false` caller never requested it, so never leak it; (2) when a
@@ -647,24 +639,69 @@ struct ImageTransformArgs {
   orientation: Option<Orientation>,
   crop: Option<(u32, u32, u32, u32)>,
   overlay: Vec<CompositeItem>,
-  /// Multiply the alpha channel by this factor (0.0..=1.0). Promotes the image to RGBA8.
+  /// Multiply the alpha channel by this factor (0.0..=1.0). Promotes the image to RGBA at its original depth.
   opacity: Option<f32>,
 }
 
 impl ImageTransformArgs {
-  /// Whether any staged transform changes the encoded image's dimensions or
-  /// color type. Pure value-filters (invert/contrast/blur/unsharpen/filter3x3/
-  /// brighten/huerotate) and the in-place overlay do not, so `metadata()` can
-  /// skip cloning + applying them. `opacity` is included: it promotes the image
-  /// to RGBA8, so `metadata().colorType` must reflect it (like `grayscale`).
-  fn changes_dimensions_or_color(&self) -> bool {
-    self.rotate
-      || self.orientation.is_some()
-      || self.resize.is_some()
-      || self.fast_resize.is_some()
-      || self.grayscale
-      || self.crop.is_some()
-      || self.opacity.is_some()
+  fn resolved_orientation(&self, base: Option<u16>) -> Result<Option<Orientation>> {
+    match self.orientation {
+      Some(orientation) => Ok(Some(orientation)),
+      None if self.rotate => base.map(Orientation::try_from).transpose(),
+      None => Ok(None),
+    }
+  }
+
+  // Follow apply_transforms in pipeline order without allocating a working image.
+  fn output_metadata(
+    &self,
+    mut width: u32,
+    mut height: u32,
+    mut color: ColorType,
+    base_orientation: Option<u16>,
+  ) -> Result<(u32, u32, ColorType)> {
+    if matches!(
+      self.resolved_orientation(base_orientation)?,
+      Some(
+        Orientation::MirrorHorizontalAndRotate270Cw
+          | Orientation::Rotate90Cw
+          | Orientation::MirrorHorizontalAndRotate90Cw
+          | Orientation::Rotate270Cw
+      )
+    ) {
+      std::mem::swap(&mut width, &mut height);
+    }
+    if let Some(opts) = self.resize {
+      (width, height) = output_size(width, height, opts.width, opts.height, opts.fit);
+    }
+    if let Some(opts) = self.fast_resize {
+      (width, height) = output_size(width, height, opts.width, opts.height, opts.fit);
+      color = ColorType::Rgba8;
+    }
+    if self.grayscale {
+      color = match color {
+        ColorType::Rgb8 => ColorType::L8,
+        ColorType::Rgba8 => ColorType::La8,
+        ColorType::Rgb16 => ColorType::L16,
+        ColorType::Rgba16 => ColorType::La16,
+        // DynamicImage::grayscale keeps float images in RGB/RGBA.
+        other => other,
+      };
+    }
+    if self.opacity.is_some() {
+      color = match color {
+        ColorType::L16 | ColorType::La16 | ColorType::Rgb16 | ColorType::Rgba16 => {
+          ColorType::Rgba16
+        }
+        ColorType::Rgb32F | ColorType::Rgba32F => ColorType::Rgba32F,
+        _ => ColorType::Rgba8,
+      };
+    }
+    if let Some((x, y, w, h)) = self.crop {
+      width = w.min(width.saturating_sub(x));
+      height = h.min(height.saturating_sub(y));
+    }
+    Ok((width, height, color))
   }
 
   /// No staged transform — the encode pipeline only reads the image, so it can borrow the
@@ -688,27 +725,35 @@ impl ImageTransformArgs {
   }
 }
 
-/// Apply the staged pipeline to `image` in pipeline order:
-/// rotate/orientation -> resize -> fast_resize -> grayscale ->
-/// [value filters, encode-only] -> crop. The overlay step is NOT handled here
-/// (it needs the surrounding task's lifetime/cache); callers apply it after.
-///
-/// `for_encode == false` (metadata) skips the pure value-filters, which never
-/// change dimensions or color type.
+fn resize_height(width: u32, height: u32, target_width: u32, target_height: Option<u32>) -> u32 {
+  // Keep the same f32 truncation as resize and fast_resize.
+  target_height.unwrap_or((target_width as f32 / width as f32 * height as f32) as u32)
+}
+
+fn output_size(
+  width: u32,
+  height: u32,
+  target_width: u32,
+  target_height: Option<u32>,
+  fit: Option<ResizeFit>,
+) -> (u32, u32) {
+  let target_height = resize_height(width, height, target_width, target_height);
+  match fit.unwrap_or_default() {
+    ResizeFit::Inside => {
+      crate::utils::resize_dimensions(width, height, target_width, target_height, false)
+    }
+    ResizeFit::Cover | ResizeFit::Fill => (target_width, target_height),
+  }
+}
+
+/// Apply the staged transforms before compositing overlays.
 fn apply_transforms(
   image: &mut DynamicImage,
   args: &ImageTransformArgs,
   base_orientation: Option<u16>,
-  for_encode: bool,
 ) -> Result<()> {
-  let orientation = args
-    .orientation
-    .map(Ok)
-    .or_else(|| base_orientation.map(|o| o.try_into()));
-  if (args.rotate || args.orientation.is_some())
-    && let Some(orientation) = orientation
-  {
-    match orientation? {
+  if let Some(orientation) = args.resolved_orientation(base_orientation)? {
+    match orientation {
       Orientation::Horizontal => {}
       Orientation::MirrorHorizontal => *image = image.fliph(),
       Orientation::Rotate180 => *image = image.rotate180(),
@@ -719,39 +764,15 @@ fn apply_transforms(
       Orientation::Rotate270Cw => *image = image.rotate270(),
     }
   }
-  let raw_width = image.width();
-  let raw_height = image.height();
-  if let Some(ResizeOptions {
-    width,
-    height,
-    filter,
-    fit,
-  }) = args.resize
-  {
-    match fit.unwrap_or_default() {
-      // the `resize_to_fill` is behavior like cover
-      ResizeFit::Cover => {
-        *image = image.resize_to_fill(
-          width,
-          height.unwrap_or(((width as f32 / raw_width as f32) * (raw_height as f32)) as u32),
-          filter.unwrap_or_default().into(),
-        )
-      }
-      ResizeFit::Fill => {
-        *image = image.resize_exact(
-          width,
-          height.unwrap_or(((width as f32 / raw_width as f32) * (raw_height as f32)) as u32),
-          filter.unwrap_or_default().into(),
-        )
-      }
-      ResizeFit::Inside => {
-        *image = image.resize(
-          width,
-          height.unwrap_or(((width as f32 / raw_width as f32) * (raw_height as f32)) as u32),
-          filter.unwrap_or_default().into(),
-        )
-      }
-    }
+  if let Some(opts) = args.resize {
+    let width = opts.width;
+    let height = resize_height(image.width(), image.height(), width, opts.height);
+    let filter = opts.filter.unwrap_or_default().into();
+    *image = match opts.fit.unwrap_or_default() {
+      ResizeFit::Cover => image.resize_to_fill(width, height, filter),
+      ResizeFit::Fill => image.resize_exact(width, height, filter),
+      ResizeFit::Inside => image.resize(width, height, filter),
+    };
   }
   if let Some(options) = args.fast_resize {
     let resized_image = fast_resize(std::mem::take(image), options)?;
@@ -773,40 +794,34 @@ fn apply_transforms(
   if args.grayscale {
     *image = image.grayscale();
   }
-  if for_encode {
-    // Alpha invariant (#42): the value/color filters must leave alpha untouched so opacity
-    // scales the real transparency, while the SPATIAL filters (`blur`/`unsharpen`/
-    // `filter3x3`) feather alpha on purpose. `invert` (passes `rgba[3]` through) and
-    // `brighten` (`map_with_alpha(|a| a)`) already do; `apply_contrast` and
-    // `apply_huerotate` are depth-aware, alpha-preserving re-implementations of the crate
-    // filters (which otherwise scale/crush alpha as a side effect). Nothing here needs an
-    // alpha snapshot.
-    if args.invert {
-      image.invert();
-    }
-    if let Some(contrast) = args.contrast {
-      apply_contrast(image, contrast);
-    }
-    if let Some(blur) = args.blur {
-      *image = image.blur(blur);
-    }
-    if let Some((sigma, threshold)) = args.unsharpen {
-      *image = image.unsharpen(sigma, threshold);
-    }
-    if let Some(filter) = args.filter3x3 {
-      *image = image.filter3x3(filter.as_ref());
-    }
-    if let Some(brighten) = args.brightness {
-      *image = image.brighten(brighten);
-    }
-    if let Some(hue) = args.huerotate {
-      apply_huerotate(image, hue);
-    }
+  // Alpha invariant (#42): the value/color filters must leave alpha untouched so opacity
+  // scales the real transparency, while the SPATIAL filters (`blur`/`unsharpen`/
+  // `filter3x3`) feather alpha on purpose. `invert` (passes `rgba[3]` through) and
+  // `brighten` (`map_with_alpha(|a| a)`) already do; `apply_contrast` and
+  // `apply_huerotate` are depth-aware, alpha-preserving re-implementations of the crate
+  // filters (which otherwise scale/crush alpha as a side effect). Nothing here needs an
+  // alpha snapshot.
+  if args.invert {
+    image.invert();
   }
-  // Multiply the alpha channel (issue #42), applied AFTER the value filters. The value
-  // filters leave alpha untouched and the spatial filters feather it on purpose, so the
-  // CURRENT alpha is exactly what opacity should scale. Unconditional (not gated on
-  // `for_encode`) so a pending opacity is reflected in `metadata().colorType`.
+  if let Some(contrast) = args.contrast {
+    apply_contrast(image, contrast);
+  }
+  if let Some(blur) = args.blur {
+    *image = image.blur(blur);
+  }
+  if let Some((sigma, threshold)) = args.unsharpen {
+    *image = image.unsharpen(sigma, threshold);
+  }
+  if let Some(filter) = args.filter3x3 {
+    *image = image.filter3x3(filter.as_ref());
+  }
+  if let Some(brighten) = args.brightness {
+    *image = image.brighten(brighten);
+  }
+  if let Some(hue) = args.huerotate {
+    apply_huerotate(image, hue);
+  }
   if let Some(factor) = args.opacity {
     apply_opacity(image, factor);
   }
@@ -867,7 +882,7 @@ impl Task for EncodeTask {
       &meta.image
     } else {
       let mut img = meta.image.clone();
-      apply_transforms(&mut img, &self.image_transform_args, meta.orientation, true)?;
+      apply_transforms(&mut img, &self.image_transform_args, meta.orientation)?;
       // Defer the composite flatten/restore to the end of the chain so intermediate alpha (e.g. a
       // `DestOut` hole) survives for later items (#138). Capture the pre-composite color type.
       let pre_composite_color = img.color();
@@ -2696,6 +2711,101 @@ mod tests {
   use image::{ColorType, DynamicImage, ImageBuffer, RgbImage, Rgba, RgbaImage};
 
   #[test]
+  fn metadata_matches_transformed_pixels_across_depths() {
+    use super::{FastResizeOptions, Orientation, ResizeFit, ResizeOptions};
+    use ColorType::*;
+
+    for color in [
+      L8, La8, Rgb8, Rgba8, L16, La16, Rgb16, Rgba16, Rgb32F, Rgba32F,
+    ] {
+      let check = |args: ImageTransformArgs, exif| {
+        let expected = args.output_metadata(13, 7, color, exif).unwrap();
+        let mut image = DynamicImage::new(13, 7, color);
+        apply_transforms(&mut image, &args, exif).unwrap();
+        assert_eq!(
+          expected,
+          (image.width(), image.height(), image.color()),
+          "{color:?}"
+        );
+      };
+      for (grayscale, opacity) in [(true, None), (false, Some(0.6)), (true, Some(0.6))] {
+        check(
+          ImageTransformArgs {
+            grayscale,
+            opacity,
+            ..Default::default()
+          },
+          None,
+        );
+      }
+      for fit in [ResizeFit::Inside, ResizeFit::Fill, ResizeFit::Cover] {
+        check(
+          ImageTransformArgs {
+            fast_resize: Some(FastResizeOptions {
+              width: 1,
+              height: None, // 7 / 13 truncates to zero before applying fit.
+              fit: Some(fit),
+              filter: None,
+            }),
+            ..Default::default()
+          },
+          None,
+        );
+        let resize = Some(ResizeOptions {
+          width: 9,
+          height: Some(6),
+          fit: Some(fit),
+          filter: None,
+        });
+        check(
+          ImageTransformArgs {
+            rotate: true,
+            resize,
+            ..Default::default()
+          },
+          Some(6),
+        );
+        check(
+          ImageTransformArgs {
+            orientation: Some(Orientation::MirrorHorizontal),
+            resize,
+            fast_resize: Some(FastResizeOptions {
+              width: 7,
+              height: None,
+              fit: Some(fit),
+              filter: None,
+            }),
+            grayscale: true,
+            crop: Some((1, 1, 99, 99)),
+            ..Default::default()
+          },
+          Some(6),
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn metadata_handles_empty_crops_and_invalid_exif() {
+    let args = ImageTransformArgs {
+      rotate: true,
+      crop: Some((u32::MAX, 2, 3, 7)),
+      ..Default::default()
+    };
+    assert_eq!(
+      args
+        .output_metadata(7, 5, ColorType::Rgb8, Some(6))
+        .unwrap(),
+      (0, 5, ColorType::Rgb8)
+    );
+    assert!(
+      args
+        .output_metadata(7, 5, ColorType::Rgb8, Some(9))
+        .is_err()
+    );
+  }
+
+  #[test]
   fn huerotate_preserves_16bit_color_through_pipeline() {
     // `image` 0.25's `DynamicImage::huerotate` clamps every channel to a hardcoded 255,
     // crushing 16-bit color to 8-bit. The pipeline must use a depth-aware hue rotation:
@@ -2707,7 +2817,7 @@ mod tests {
       huerotate: Some(0),
       ..Default::default()
     };
-    apply_transforms(&mut img, &args, None, true).unwrap();
+    apply_transforms(&mut img, &args, None).unwrap();
     assert_eq!(img.color(), ColorType::Rgb16, "must stay 16-bit");
     assert_eq!(
       img.to_rgb16().get_pixel(0, 0).0,
@@ -2791,7 +2901,7 @@ mod tests {
         opacity: Some(0.5),
         ..Default::default()
       };
-      apply_transforms(&mut img, &args, None, true).unwrap();
+      apply_transforms(&mut img, &args, None).unwrap();
       img.to_rgba32f().get_pixel(0, 0).0[3]
     };
     let without = alpha_of(None);
@@ -2882,7 +2992,7 @@ mod tests {
         opacity,
         ..Default::default()
       };
-      apply_transforms(&mut img, &args, None, true).unwrap();
+      apply_transforms(&mut img, &args, None).unwrap();
       img.to_rgba8().get_pixel(0, 0).0[3]
     };
     assert_eq!(
@@ -2914,7 +3024,7 @@ mod tests {
       opacity: Some(0.5),
       ..Default::default()
     };
-    apply_transforms(&mut img, &args, None, true).unwrap();
+    apply_transforms(&mut img, &args, None).unwrap();
     assert_eq!(img.color(), ColorType::Rgba16, "must stay 16-bit");
     let alpha = img.to_rgba16().get_pixel(0, 0).0[3];
     assert!(
@@ -3153,7 +3263,7 @@ mod tests {
         opacity: Some(1.0),
         ..Default::default()
       };
-      apply_transforms(&mut img, &args, None, true).unwrap();
+      apply_transforms(&mut img, &args, None).unwrap();
       img.to_rgba8().get_pixel(0, 0).0
     };
     let with_noop_contrast = {
@@ -3164,7 +3274,7 @@ mod tests {
         opacity: Some(1.0),
         ..Default::default()
       };
-      apply_transforms(&mut img, &args, None, true).unwrap();
+      apply_transforms(&mut img, &args, None).unwrap();
       img.to_rgba8().get_pixel(0, 0).0
     };
     assert_eq!(
