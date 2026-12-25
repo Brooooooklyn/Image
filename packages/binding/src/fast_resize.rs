@@ -74,18 +74,17 @@ pub struct FastResizeOptions {
 pub fn fast_resize(img: DynamicImage, options: FastResizeOptions) -> Result<Image<'static>> {
   let width = img.width();
   let height = img.height();
+  let fit = options.fit.unwrap_or_default();
   // Create container for data of destination image
   let mut dst_width = options.width;
-  let mut dst_height = options
-    .height
-    .unwrap_or((options.width as f32 / width as f32 * height as f32) as u32);
+  let (mut dst_height, fit) =
+    crate::utils::resize_target(width, height, options.width, options.height, fit)?;
 
   let mut resize_options = fr::ResizeOptions {
     algorithm: fr::ResizeAlg::Convolution(options.filter.unwrap_or_default().into()),
     ..Default::default()
   };
 
-  let fit = options.fit.unwrap_or_default();
   match fit {
     ResizeFit::Cover => {
       resize_options = resize_options.fit_into_destination(None);
@@ -185,8 +184,8 @@ mod tests {
       )
       .unwrap();
       let mut options = fr::ResizeOptions::default();
-      let dst_height =
-        height.unwrap_or((width as f32 / src_width as f32 * src_height as f32) as u32);
+      let (dst_height, fit) =
+        crate::utils::resize_target(src_width, src_height, width, height, fit).unwrap();
       let (dst_width, dst_height) = match fit {
         ResizeFit::Cover => {
           options = options.fit_into_destination(None);

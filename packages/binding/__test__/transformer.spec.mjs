@@ -365,6 +365,62 @@ test('fastResize() Cover crops around the center on both axes (#308)', async (t)
   t.deepEqual([tall[0], tall[1], tall[8], tall[9]], [0, 2, 0, 3], 'rows 2 and 3 of 6')
 })
 
+for (const method of ['resize', 'fastResize']) {
+  const size = async (t, [width, height], options) => {
+    const image = Transformer.fromRgbaPixels(new Uint8Array(width * height * 4), width, height)[method](options)
+    const meta = await image.metadata()
+    const encoded = await roundTripMeta(await image.png())
+    t.deepEqual([encoded.width, encoded.height], [meta.width, meta.height], 'metadata() matches the encoded size')
+    return [meta.width, meta.height]
+  }
+
+  test(`${method}() without a height keeps the requested width and the aspect ratio`, async (t) => {
+    // Inside used to give 99x33 and 199x133.
+    t.deepEqual(await size(t, [1000, 333], { width: 100, fit: ResizeFit.Inside }), [100, 33])
+    t.deepEqual(await size(t, [640, 427], { width: 200, fit: ResizeFit.Inside }), [200, 133])
+    for (const fit of [ResizeFit.Cover, ResizeFit.Fill, ResizeFit.Inside]) {
+      // Cover and Fill used to give 13x12, and 5x0, which most encoders reject.
+      t.deepEqual(await size(t, [22, 22], { width: 13, fit }), [13, 13])
+      t.deepEqual(await size(t, [100, 1], { width: 5, fit }), [5, 1])
+    }
+  })
+
+  test(`${method}() without a height scales a very wide image instead of cropping it`, async (t) => {
+    // The one-row minimum is taller than the aspect ratio, so Cover would keep only the middle 10 columns.
+    const pixels = Uint8Array.from(Array.from({ length: 200 }, (_, x) => [x, x, x, 255]).flat())
+    const row = async (options) => {
+      const raw = await Transformer.fromRgbaPixels(pixels, 200, 1)[method]({ width: 10, ...options }).rawPixels()
+      return Array.from(raw).filter((_, i) => i % 4 === 0)
+    }
+    const scaled = await row({ fit: ResizeFit.Fill })
+    t.true(scaled[0] < 20 && scaled[9] > 180, 'both ends are still there')
+    t.deepEqual(await row({}), scaled)
+    t.deepEqual(await row({ fit: ResizeFit.Cover }), scaled)
+    // An explicit height still asks Cover to crop.
+    const cropped = await row({ height: 1 })
+    t.true(cropped[0] > 80 && cropped[9] < 120)
+  })
+
+  test(`${method}() without a height rejects an empty image instead of aborting`, async (t) => {
+    for (const fit of [ResizeFit.Cover, ResizeFit.Fill, ResizeFit.Inside]) {
+      const image = Transformer.fromRgbaPixels(new Uint8Array(0), 0, 1)[method]({ width: 1, fit })
+      await t.throwsAsync(image.rawPixels(), { message: /requires an explicit height/ })
+    }
+  })
+
+  test(`${method}() with a height fills the target from an empty image instead of aborting`, async (t) => {
+    for (const [width, height] of [
+      [0, 1],
+      [1, 0],
+    ]) {
+      const image = Transformer.fromRgbaPixels(new Uint8Array(0), width, height)[method]({ width: 3, height: 2 })
+      const meta = await image.metadata()
+      t.deepEqual([meta.width, meta.height], [3, 2])
+      t.is((await image.rawPixels()).length, 3 * 2 * 4)
+    }
+  })
+}
+
 test('metadata() reflects chained rotate().resize().crop() in order (#158)', async (t) => {
   const buffer = await fs.readFile(join(ORIENTATION_DIR, 'orientation_6.jpg'))
   const expected = await roundTripMeta(await new Transformer(buffer).rotate().resize(300).crop(10, 10, 100, 80).png())

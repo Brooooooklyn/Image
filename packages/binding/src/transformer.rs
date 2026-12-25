@@ -21,6 +21,7 @@ use crate::{
   fast_resize::{FastResizeOptions, ResizeFit, fast_resize},
   heic::HeicConfig,
   png::PngEncodeOptions,
+  utils::{resize_dimensions, resize_target},
 };
 
 static FONT_RESOLVER: once_cell::sync::Lazy<FontdbResolver> =
@@ -665,18 +666,19 @@ impl ImageTransformArgs {
     if matches!(self.resolved_orientation(exif)?.map(u16::from), Some(5..=8)) {
       std::mem::swap(&mut width, &mut height);
     }
-    let mut resize = |w, h, fit: Option<ResizeFit>| {
-      let h = resize_height(width, height, w, h);
-      (width, height) = match fit.unwrap_or_default() {
-        ResizeFit::Inside => crate::utils::resize_dimensions(width, height, w, h, false),
+    let mut resize = |w, h, fit: Option<ResizeFit>| -> Result<()> {
+      let (h, fit) = resize_target(width, height, w, h, fit.unwrap_or_default())?;
+      (width, height) = match fit {
+        ResizeFit::Inside => resize_dimensions(width, height, w, h, false),
         ResizeFit::Cover | ResizeFit::Fill => (w, h),
       };
+      Ok(())
     };
     if let Some(opts) = self.resize {
-      resize(opts.width, opts.height, opts.fit);
+      resize(opts.width, opts.height, opts.fit)?;
     }
     if let Some(opts) = self.fast_resize {
-      resize(opts.width, opts.height, opts.fit);
+      resize(opts.width, opts.height, opts.fit)?;
       color = ColorType::Rgba8;
     }
     if self.grayscale || self.opacity.is_some() {
@@ -713,11 +715,6 @@ impl ImageTransformArgs {
   }
 }
 
-fn resize_height(width: u32, height: u32, target_width: u32, target_height: Option<u32>) -> u32 {
-  // Keep the same f32 truncation as resize and fast_resize.
-  target_height.unwrap_or((target_width as f32 / width as f32 * height as f32) as u32)
-}
-
 /// Apply the staged transforms before compositing overlays.
 fn apply_transforms(
   image: &mut DynamicImage,
@@ -743,9 +740,15 @@ fn apply_transforms(
     fit,
   }) = args.resize
   {
-    let height = resize_height(image.width(), image.height(), width, height);
+    let (height, fit) = resize_target(
+      image.width(),
+      image.height(),
+      width,
+      height,
+      fit.unwrap_or_default(),
+    )?;
     let filter = filter.unwrap_or_default().into();
-    *image = match fit.unwrap_or_default() {
+    *image = match fit {
       ResizeFit::Cover => image.resize_to_fill(width, height, filter),
       ResizeFit::Fill => image.resize_exact(width, height, filter),
       ResizeFit::Inside => image.resize(width, height, filter),
@@ -2698,7 +2701,7 @@ mod tests {
             filter: None,
           })
         };
-        // Width 1 makes the inferred height truncate to zero before applying fit.
+        // Width 1 makes the inferred height less than one row.
         check(
           ImageTransformArgs {
             fast_resize: fast(1),

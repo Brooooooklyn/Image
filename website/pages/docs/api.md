@@ -226,6 +226,8 @@ interface FastResizeOptions {
 }
 ```
 
+Leave out `height` to keep the source aspect ratio at the given `width`.
+
 ## Enums
 
 ### `ChromaSubsampling`
