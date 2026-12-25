@@ -88,8 +88,7 @@ pub fn fast_resize(img: DynamicImage, options: FastResizeOptions) -> Result<Imag
   let fit = options.fit.unwrap_or_default();
   match fit {
     ResizeFit::Cover => {
-      resize_options = resize_options
-        .fit_into_destination(Some(((dst_width as f64) / 2.0, (dst_height as f64) / 2.0)));
+      resize_options = resize_options.fit_into_destination(None);
     }
     ResizeFit::Fill => {}
     ResizeFit::Inside => {
@@ -115,9 +114,6 @@ pub fn fast_resize(img: DynamicImage, options: FastResizeOptions) -> Result<Imag
   )
   .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
 
-  // Historically both this binding and the convolution premultiply and undo alpha.
-  // Preserve both rounding steps, but use the working pixels for the inner pass
-  // instead of letting the resizer allocate a second full-size alpha buffer.
   // Only identical dimensions or a crop-only Cover can qualify for the
   // resizer's direct-copy shortcut. Leave its exact (including floating-point
   // crop coordinates) decision to the resizer in those cases.
@@ -125,27 +121,22 @@ pub fn fast_resize(img: DynamicImage, options: FastResizeOptions) -> Result<Imag
     || (matches!(fit, ResizeFit::Cover)
       && ((width == dst_width && dst_height <= height)
         || (height == dst_height && dst_width <= width)));
-  let passes = if !may_direct_copy {
-    resize_options = resize_options.use_alpha(false);
-    2
-  } else {
-    1
-  };
   let alpha = fr::MulDiv::default();
-  // Conversion fills missing alpha with 255, so source multiplication is
-  // an identity. Fixed-point convolution can still produce alpha < 255.
-  let source_passes = if has_alpha { passes } else { 0 };
-  for _ in 0..source_passes {
-    alpha
-      .multiply_alpha_inplace(&mut src_image)
-      .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
+  if !may_direct_copy {
+    resize_options = resize_options.use_alpha(false);
+    // RGB conversion fills alpha with 255. Only the input multiply is an identity.
+    if has_alpha {
+      alpha
+        .multiply_alpha_inplace(&mut src_image)
+        .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
+    }
   }
 
   fr::Resizer::new()
     .resize(&src_image, &mut dst_image, Some(&resize_options))
     .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
 
-  for _ in 0..passes {
+  if !may_direct_copy {
     alpha
       .divide_alpha_inplace(&mut dst_image)
       .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
@@ -156,6 +147,7 @@ pub fn fast_resize(img: DynamicImage, options: FastResizeOptions) -> Result<Imag
 #[cfg(test)]
 mod tests {
   use super::*;
+  use image::{Rgba, RgbaImage};
 
   #[test]
   fn fast_resize_preserves_alpha_rounding() {
@@ -165,6 +157,7 @@ mod tests {
       (17, 13, 17, Some(13), ResizeFit::Fill),
       (17, 13, 17, Some(7), ResizeFit::Fill),
       (17, 13, 9, Some(13), ResizeFit::Cover),
+      (17, 13, 10, Some(13), ResizeFit::Cover),
       (17, 13, 17, Some(23), ResizeFit::Cover),
       (17, 13, 23, Some(13), ResizeFit::Cover),
       (17, 13, 7, Some(5), ResizeFit::Cover),
@@ -181,23 +174,20 @@ mod tests {
         let i = (y * src_width + x) as u8;
         image::Rgba([i, 255 - i, 97, [0, 1, 17, 127, 254, 255][i as usize % 6]])
       });
-      // Reference path: premultiply once and let fast_image_resize handle
-      // convolution alpha internally (or skip it for an exact copy).
-      let mut src = Image::from_vec_u8(
+      // Compare against the resizer's default alpha handling.
+      let src = Image::from_vec_u8(
         src_width,
         src_height,
         pixels.clone().into_raw(),
         fr::PixelType::U8x4,
       )
       .unwrap();
-      let alpha = fr::MulDiv::default();
-      alpha.multiply_alpha_inplace(&mut src).unwrap();
       let mut options = fr::ResizeOptions::default();
       let dst_height =
         height.unwrap_or((width as f32 / src_width as f32 * src_height as f32) as u32);
       let (dst_width, dst_height) = match fit {
         ResizeFit::Cover => {
-          options = options.fit_into_destination(Some((width as f64 / 2., dst_height as f64 / 2.)));
+          options = options.fit_into_destination(None);
           (width, dst_height)
         }
         ResizeFit::Inside => {
@@ -209,7 +199,6 @@ mod tests {
       fr::Resizer::new()
         .resize(&src, &mut expected, Some(&options))
         .unwrap();
-      alpha.divide_alpha_inplace(&mut expected).unwrap();
 
       let actual = fast_resize(
         DynamicImage::ImageRgba8(pixels),
@@ -251,5 +240,164 @@ mod tests {
         fast_resize(rgba, options).unwrap().buffer()
       );
     }
+  }
+
+  #[test]
+  fn fast_resize_weights_colors_by_alpha_once() {
+    // Box averages two source samples. Straight RGB is the alpha-weighted
+    // sum divided by the summed alpha: red=255*64/256, blue=255*192/256.
+    let image = DynamicImage::ImageRgba8(
+      RgbaImage::from_raw(2, 1, vec![255, 0, 0, 64, 0, 0, 255, 192]).unwrap(),
+    );
+    let result = fast_resize(
+      image,
+      FastResizeOptions {
+        width: 1,
+        height: Some(1),
+        filter: Some(FastResizeFilter::Box),
+        fit: Some(ResizeFit::Fill),
+      },
+    )
+    .unwrap();
+    assert_eq!(result.buffer(), &[64, 0, 191, 128]);
+  }
+
+  #[test]
+  fn fast_resize_ignores_transparent_rgb_during_convolution() {
+    let image = DynamicImage::ImageRgba8(
+      RgbaImage::from_raw(2, 1, vec![255, 0, 0, 0, 0, 0, 255, 255]).unwrap(),
+    );
+    let result = fast_resize(
+      image,
+      FastResizeOptions {
+        width: 1,
+        height: Some(1),
+        filter: Some(FastResizeFilter::Box),
+        fit: Some(ResizeFit::Fill),
+      },
+    )
+    .unwrap();
+    assert_eq!(result.buffer(), &[0, 0, 255, 128]);
+  }
+
+  #[test]
+  fn fast_resize_preserves_direct_copy_pixels() {
+    let pixels = RgbaImage::from_fn(6, 2, |x, y| {
+      Rgba([x as u8 * 37, y as u8 * 91, 127, x as u8])
+    });
+    let image = DynamicImage::ImageRgba8(pixels.clone());
+    let same = fast_resize(
+      image,
+      FastResizeOptions {
+        width: 6,
+        height: Some(2),
+        filter: None,
+        fit: Some(ResizeFit::Fill),
+      },
+    )
+    .unwrap();
+    assert_eq!(same.buffer(), pixels.as_raw());
+
+    // Uniform columns make the crop test independent of Cover alignment.
+    let crop_pixels = RgbaImage::from_fn(6, 2, |_, y| Rgba([37, y as u8 * 91, 127, y as u8]));
+    let crop_image = DynamicImage::ImageRgba8(crop_pixels.clone());
+    let cropped = fast_resize(
+      crop_image,
+      FastResizeOptions {
+        width: 2,
+        height: Some(2),
+        filter: None,
+        fit: Some(ResizeFit::Cover),
+      },
+    )
+    .unwrap();
+    let expected = image::imageops::crop_imm(&crop_pixels, 0, 0, 2, 2).to_image();
+    assert_eq!(cropped.buffer(), expected.as_raw());
+  }
+
+  #[test]
+  fn fast_resize_cover_crops_from_center_on_both_axes() {
+    for (width, height, left, top) in [(6, 2, 2, 0), (2, 6, 0, 2)] {
+      let pixels = RgbaImage::from_fn(width, height, |x, y| {
+        Rgba([x as u8 * 37, y as u8 * 37, 91, 255])
+      });
+      let image = DynamicImage::ImageRgba8(pixels.clone());
+      let result = fast_resize(
+        image,
+        FastResizeOptions {
+          width: 2,
+          height: Some(2),
+          filter: None,
+          fit: Some(ResizeFit::Cover),
+        },
+      )
+      .unwrap();
+      let expected = image::imageops::crop_imm(&pixels, left, top, 2, 2).to_image();
+      assert_eq!(result.buffer(), expected.as_raw());
+    }
+  }
+
+  #[test]
+  fn fast_resize_cover_centers_before_downsampling() {
+    for (width, height) in [(8, 4), (4, 8)] {
+      // Four central samples along the long axis are preserved, then Box
+      // averages each adjacent pair. Other channels distinguish the short axis.
+      let pixels = RgbaImage::from_fn(width, height, |x, y| {
+        Rgba([x as u8 * 20, y as u8 * 20, 91, 255])
+      });
+      let image = DynamicImage::ImageRgba8(pixels);
+      let result = fast_resize(
+        image,
+        FastResizeOptions {
+          width: 2,
+          height: Some(2),
+          filter: Some(FastResizeFilter::Box),
+          fit: Some(ResizeFit::Cover),
+        },
+      )
+      .unwrap();
+      let left = ((width - 4) / 2 * 20) as u8;
+      let top = ((height - 4) / 2 * 20) as u8;
+      assert_eq!(
+        result.buffer(),
+        &[
+          left + 10,
+          top + 10,
+          91,
+          255,
+          left + 50,
+          top + 10,
+          91,
+          255,
+          left + 10,
+          top + 50,
+          91,
+          255,
+          left + 50,
+          top + 50,
+          91,
+          255,
+        ]
+      );
+    }
+  }
+
+  #[test]
+  fn fast_resize_cover_interpolates_half_pixel_center() {
+    // A 17 -> 10 crop starts at 3.5. Rounding to either column loses the midpoint.
+    let pixels = RgbaImage::from_fn(17, 13, |x, _| Rgba([x as u8 * 10, 0, 0, 255]));
+    let image = DynamicImage::ImageRgba8(pixels);
+    let result = fast_resize(
+      image,
+      FastResizeOptions {
+        width: 10,
+        height: Some(13),
+        filter: Some(FastResizeFilter::Bilinear),
+        fit: Some(ResizeFit::Cover),
+      },
+    )
+    .unwrap();
+    let expected = RgbaImage::from_fn(10, 13, |x, _| Rgba([35 + x as u8 * 10, 0, 0, 255]));
+    assert_eq!(result.buffer(), expected.as_raw());
   }
 }
