@@ -244,6 +244,27 @@ test('metadata() reflects grayscale colorType (#158)', async (t) => {
   t.not(meta.colorType, JsColorType.Rgb8)
 })
 
+test('resizeOnce matches a reusable pipeline for translucent pixels and EXIF orientation', async (t) => {
+  const pixels = Buffer.from(Array.from({ length: 17 * 13 * 4 }, (_, i) => (i * 71) ^ (i >> 3)))
+  const png = await Transformer.fromRgbaPixels(pixels, 17, 13).png()
+  const options = { width: 9, height: 7, fit: ResizeFit.Inside }
+  for (const input of [png, WITH_EXIF_JPG]) {
+    const original = Buffer.from(input)
+    const reusable = new Transformer(input).rotate().fastResize(options)
+    for (const format of ['png', 'webp']) {
+      const expected = await reusable[format]()
+      t.deepEqual(await Transformer.resizeOnce(input, options, format), expected)
+      t.deepEqual(await reusable[format](), expected)
+    }
+    t.deepEqual(input, original)
+  }
+})
+
+test('resizeOnce rejects unsupported output formats and invalid input', async (t) => {
+  t.throws(() => Transformer.resizeOnce(PNG, { width: 8 }, 'unknown'), { code: 'InvalidArg' })
+  await t.throwsAsync(Transformer.resizeOnce(Buffer.from('invalid'), { width: 8 }, 'png'))
+})
+
 test('metadata() reflects fastResize dims + Rgba8 colorType (#158)', async (t) => {
   const expected = await roundTripMeta(await new Transformer(PNG).fastResize({ width: 256 }).png())
   const meta = await new Transformer(PNG).fastResize({ width: 256 }).metadata()

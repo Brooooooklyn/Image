@@ -858,15 +858,19 @@ impl Task for EncodeTask {
   type JsValue = Buffer;
 
   fn compute(&mut self) -> Result<Self::Output> {
+    // A one-shot task has no Transformer retaining its source. Check ownership
+    // before borrowing the metadata. Reusable pipelines must keep the cache intact.
+    let exclusive = Arc::get_mut(&mut self.image).is_some();
     let meta = self.image.get(self.image_transform_args.rotate)?;
-    // Only clone when the pipeline will mutate the pixels. A plain encode with nothing staged
-    // borrows the cached decode read-only — no memory doubling (PR #218). When transforms/overlay
-    // ARE staged we clone so the shared cache stays pristine and reuse stays idempotent (#158, Task 4).
     let owned;
     let dynamic_image: &DynamicImage = if self.image_transform_args.is_noop() {
       &meta.image
     } else {
-      let mut img = meta.image.clone();
+      let mut img = if exclusive {
+        std::mem::take(&mut meta.image)
+      } else {
+        meta.image.clone()
+      };
       apply_transforms(&mut img, &self.image_transform_args, meta.orientation, true)?;
       // Defer the composite flatten/restore to the end of the chain so intermediate alpha (e.g. a
       // `DestOut` hole) survives for later items (#138). Capture the pre-composite color type.
@@ -1058,6 +1062,26 @@ impl Transformer {
     Self {
       dynamic_image: Arc::new(ThreadsafeDynamicImage::new(Arc::new(input))),
       image_transform_args: ImageTransformArgs::default(),
+    }
+  }
+
+  #[napi]
+  /// Auto-orient, fast-resize and encode a single preview with default encoder settings.
+  /// Equivalent to new Transformer(input).rotate().fastResize(options).png() or .webp().
+  pub fn resize_once(
+    input: Uint8Array,
+    options: FastResizeOptions,
+    #[napi(ts_arg_type = "'png' | 'webp'")] format: String,
+    signal: Option<AbortSignal>,
+  ) -> Result<AsyncTask<EncodeTask>> {
+    let mut image = Self::new(input);
+    image.rotate(None);
+    image.fast_resize(options);
+    // Only the task retains the decode when it is scheduled.
+    match format.as_str() {
+      "png" => Ok(image.png(None, signal)),
+      "webp" => Ok(image.webp(None, signal)),
+      _ => Err(Error::new(Status::InvalidArg, "Expected 'png' or 'webp'")),
     }
   }
 
