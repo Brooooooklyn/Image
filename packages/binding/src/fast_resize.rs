@@ -74,15 +74,6 @@ pub struct FastResizeOptions {
 pub fn fast_resize(img: DynamicImage, options: FastResizeOptions) -> Result<Image<'static>> {
   let width = img.width();
   let height = img.height();
-  // The caller owns a working image, separate from the Transformer's cached source.
-  let mut src_image = Image::from_vec_u8(
-    width,
-    height,
-    img.into_rgba8().into_raw(),
-    fr::PixelType::U8x4,
-  )
-  .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
-
   // Create container for data of destination image
   let mut dst_width = options.width;
   let mut dst_height = options
@@ -108,11 +99,21 @@ pub fn fast_resize(img: DynamicImage, options: FastResizeOptions) -> Result<Imag
       dst_height = height;
     }
   }
-  let mut dst_image = Image::new(dst_width, dst_height, src_image.pixel_type());
+  let mut dst_image = Image::new(dst_width, dst_height, fr::PixelType::U8x4);
 
   if width == 0 || height == 0 || dst_width == 0 || dst_height == 0 {
     return Ok(dst_image);
   }
+
+  let has_alpha = img.color().has_alpha();
+  // The caller owns a working image, separate from the Transformer's cached source.
+  let mut src_image = Image::from_vec_u8(
+    width,
+    height,
+    img.into_rgba8().into_raw(),
+    fr::PixelType::U8x4,
+  )
+  .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
 
   // Historically both this binding and the convolution premultiply and undo alpha.
   // Preserve both rounding steps, but use the working pixels for the inner pass
@@ -131,7 +132,10 @@ pub fn fast_resize(img: DynamicImage, options: FastResizeOptions) -> Result<Imag
     1
   };
   let alpha = fr::MulDiv::default();
-  for _ in 0..passes {
+  // Conversion fills missing alpha with 255, so source multiplication is
+  // an identity. Fixed-point convolution can still produce alpha < 255.
+  let source_passes = if has_alpha { passes } else { 0 };
+  for _ in 0..source_passes {
     alpha
       .multiply_alpha_inplace(&mut src_image)
       .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
@@ -222,6 +226,29 @@ mod tests {
         actual.buffer(),
         expected.buffer(),
         "{src_width}x{src_height} -> {dst_width}x{dst_height}"
+      );
+    }
+  }
+
+  #[test]
+  fn fast_resize_rgb_matches_opaque_rgba() {
+    // With a wide Box kernel, rounded weights can reduce even constant alpha.
+    for (width, height) in [(1, 1), (13, 1), (5, 0)] {
+      let rgb = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        8372,
+        1,
+        image::Rgb([200, 160, 90]),
+      ));
+      let rgba = DynamicImage::ImageRgba8(rgb.to_rgba8());
+      let options = FastResizeOptions {
+        width,
+        height: Some(height),
+        fit: Some(ResizeFit::Fill),
+        filter: Some(FastResizeFilter::Box),
+      };
+      assert_eq!(
+        fast_resize(rgb, options).unwrap().buffer(),
+        fast_resize(rgba, options).unwrap().buffer()
       );
     }
   }
