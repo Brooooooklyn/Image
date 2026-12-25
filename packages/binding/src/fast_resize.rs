@@ -78,14 +78,7 @@ pub fn fast_resize<'env>(
   let width = img.width();
   let height = img.height();
   let mut rgba8 = img.to_rgba8();
-  let mut src_image = Image::from_slice_u8(width, height, rgba8.as_mut(), fr::PixelType::U8x4)
-    .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
-
-  // Multiple RGB channels of source image by alpha channel
-  // (not required for the Nearest algorithm)
-  let alpha_mul_div = fr::MulDiv::default();
-  alpha_mul_div
-    .multiply_alpha_inplace(&mut src_image)
+  let src_image = Image::from_slice_u8(width, height, rgba8.as_mut(), fr::PixelType::U8x4)
     .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
 
   // Create container for data of destination image
@@ -114,16 +107,91 @@ pub fn fast_resize<'env>(
   }
   let mut dst_image = Image::new(dst_width, dst_height, src_image.pixel_type());
 
-  // Create Resizer instance and resize source image
-  // into buffer of destination image
+  // The resizer handles alpha premultiplication and division for convolution.
+  // Direct copies keep the original RGBA bytes.
   let mut resizer = fr::Resizer::new();
   resizer
     .resize(&src_image, &mut dst_image, Some(&resize_options))
     .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
 
-  // Divide RGB channels of destination image by alpha
-  alpha_mul_div
-    .divide_alpha_inplace(&mut dst_image)
-    .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
   Ok(dst_image)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use image::{Rgba, RgbaImage};
+
+  #[test]
+  fn fast_resize_weights_colors_by_alpha_once() {
+    // Box averages two source samples. Straight RGB is the alpha-weighted
+    // sum divided by the summed alpha: red=255*64/256, blue=255*192/256.
+    let image = DynamicImage::ImageRgba8(
+      RgbaImage::from_raw(2, 1, vec![255, 0, 0, 64, 0, 0, 255, 192]).unwrap(),
+    );
+    let result = fast_resize(
+      &image,
+      FastResizeOptions {
+        width: 1,
+        height: Some(1),
+        filter: Some(FastResizeFilter::Box),
+        fit: Some(ResizeFit::Fill),
+      },
+    )
+    .unwrap();
+    assert_eq!(result.buffer(), &[64, 0, 191, 128]);
+  }
+
+  #[test]
+  fn fast_resize_ignores_transparent_rgb_during_convolution() {
+    let image = DynamicImage::ImageRgba8(
+      RgbaImage::from_raw(2, 1, vec![255, 0, 0, 0, 0, 0, 255, 255]).unwrap(),
+    );
+    let result = fast_resize(
+      &image,
+      FastResizeOptions {
+        width: 1,
+        height: Some(1),
+        filter: Some(FastResizeFilter::Box),
+        fit: Some(ResizeFit::Fill),
+      },
+    )
+    .unwrap();
+    assert_eq!(result.buffer(), &[0, 0, 255, 128]);
+  }
+
+  #[test]
+  fn fast_resize_preserves_direct_copy_pixels() {
+    let pixels = RgbaImage::from_fn(6, 2, |x, y| {
+      Rgba([x as u8 * 37, y as u8 * 91, 127, x as u8])
+    });
+    let image = DynamicImage::ImageRgba8(pixels.clone());
+    let same = fast_resize(
+      &image,
+      FastResizeOptions {
+        width: 6,
+        height: Some(2),
+        filter: None,
+        fit: Some(ResizeFit::Fill),
+      },
+    )
+    .unwrap();
+    assert_eq!(same.buffer(), pixels.as_raw());
+
+    // Uniform columns make the crop test independent of Cover alignment.
+    let crop_pixels = RgbaImage::from_fn(6, 2, |_, y| Rgba([37, y as u8 * 91, 127, y as u8]));
+    let crop_image = DynamicImage::ImageRgba8(crop_pixels.clone());
+    let cropped = fast_resize(
+      &crop_image,
+      FastResizeOptions {
+        width: 2,
+        height: Some(2),
+        filter: None,
+        fit: Some(ResizeFit::Cover),
+      },
+    )
+    .unwrap();
+    let expected = image::imageops::crop_imm(&crop_pixels, 0, 0, 2, 2).to_image();
+    assert_eq!(cropped.buffer(), expected.as_raw());
+  }
 }
