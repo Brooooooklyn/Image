@@ -101,8 +101,7 @@ pub fn fast_resize<'env>(
 
   match options.fit.unwrap_or_default() {
     ResizeFit::Cover => {
-      resize_options = resize_options
-        .fit_into_destination(Some(((dst_width as f64) / 2.0, (dst_height as f64) / 2.0)));
+      resize_options = resize_options.fit_into_destination(None);
     }
     ResizeFit::Fill => {}
     ResizeFit::Inside => {
@@ -126,4 +125,77 @@ pub fn fast_resize<'env>(
     .divide_alpha_inplace(&mut dst_image)
     .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
   Ok(dst_image)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use image::{Rgba, RgbaImage};
+
+  #[test]
+  fn fast_resize_cover_crops_from_center_on_both_axes() {
+    for (width, height, left, top) in [(6, 2, 2, 0), (2, 6, 0, 2)] {
+      let pixels = RgbaImage::from_fn(width, height, |x, y| {
+        Rgba([x as u8 * 37, y as u8 * 37, 91, 255])
+      });
+      let image = DynamicImage::ImageRgba8(pixels.clone());
+      let result = fast_resize(
+        &image,
+        FastResizeOptions {
+          width: 2,
+          height: Some(2),
+          filter: None,
+          fit: Some(ResizeFit::Cover),
+        },
+      )
+      .unwrap();
+      let expected = image::imageops::crop_imm(&pixels, left, top, 2, 2).to_image();
+      assert_eq!(result.buffer(), expected.as_raw());
+    }
+  }
+
+  #[test]
+  fn fast_resize_cover_centers_before_downsampling() {
+    for (width, height) in [(8, 4), (4, 8)] {
+      // Four central samples along the long axis are preserved, then Box
+      // averages each adjacent pair. Other channels distinguish the short axis.
+      let pixels = RgbaImage::from_fn(width, height, |x, y| {
+        Rgba([x as u8 * 20, y as u8 * 20, 91, 255])
+      });
+      let image = DynamicImage::ImageRgba8(pixels);
+      let result = fast_resize(
+        &image,
+        FastResizeOptions {
+          width: 2,
+          height: Some(2),
+          filter: Some(FastResizeFilter::Box),
+          fit: Some(ResizeFit::Cover),
+        },
+      )
+      .unwrap();
+      let left = ((width - 4) / 2 * 20) as u8;
+      let top = ((height - 4) / 2 * 20) as u8;
+      assert_eq!(
+        result.buffer(),
+        &[
+          left + 10,
+          top + 10,
+          91,
+          255,
+          left + 50,
+          top + 10,
+          91,
+          255,
+          left + 10,
+          top + 50,
+          91,
+          255,
+          left + 50,
+          top + 50,
+          91,
+          255,
+        ]
+      );
+    }
+  }
 }
