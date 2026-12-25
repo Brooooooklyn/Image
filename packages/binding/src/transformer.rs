@@ -298,7 +298,6 @@ impl DetectedFormat {
 
 pub(crate) struct ImageMetaData {
   pub(crate) image: DynamicImage,
-  pub(crate) color_type: ColorType,
   pub(crate) exif: HashMap<String, String>,
   pub(crate) orientation: Option<u16>,
   pub(crate) format: DetectedFormat,
@@ -408,7 +407,6 @@ impl ThreadsafeDynamicImage {
           exif = _exif;
           orientation = _orientation;
         }
-        let color_type = dynamic_image.color();
         image.replace(ImageMetaData {
           image: dynamic_image,
           exif,
@@ -418,7 +416,6 @@ impl ThreadsafeDynamicImage {
           // `get(true)` (e.g. from `.rotate()`) would see `has_parsed_exif == true`,
           // skip parsing, and silently drop the orientation. See issue #199.
           has_parsed_exif: with_exif,
-          color_type,
         });
         Ok(image.as_mut().unwrap())
       }
@@ -522,12 +519,9 @@ impl Task for MetadataTask {
     let meta = self
       .dynamic_image
       .get(self.with_exif || self.image_transform_args.rotate)?;
-    let (width, height, color_type) = self.image_transform_args.output_metadata(
-      meta.image.width(),
-      meta.image.height(),
-      meta.color_type,
-      meta.orientation,
-    )?;
+    let (width, height, color_type) = self
+      .image_transform_args
+      .output_metadata(&meta.image, meta.orientation)?;
     // Decide the RETURNED EXIF/orientation (#158). Two concerns: (1) a pending
     // rotate forced us to parse EXIF above for swapped dims, but a
     // `with_exif=false` caller never requested it, so never leak it; (2) when a
@@ -655,11 +649,10 @@ impl ImageTransformArgs {
   // Follow apply_transforms in pipeline order without allocating a working image.
   fn output_metadata(
     &self,
-    mut width: u32,
-    mut height: u32,
-    mut color: ColorType,
+    image: &DynamicImage,
     base_orientation: Option<u16>,
   ) -> Result<(u32, u32, ColorType)> {
+    let (mut width, mut height, mut color) = (image.width(), image.height(), image.color());
     let exif = self.resolved_orientation(base_orientation)?.map(u16::from);
     if matches!(exif, Some(5..=8)) {
       std::mem::swap(&mut width, &mut height);
@@ -1032,7 +1025,6 @@ pub struct Transformer {
 
 fn transformer_from_rgba8(image: RgbaImage, format: DetectedFormat) -> Transformer {
   let image_meta = Box::new(Some(ImageMetaData {
-    color_type: ColorType::Rgba8,
     orientation: None,
     image: DynamicImage::ImageRgba8(image),
     exif: HashMap::new(),
@@ -2701,8 +2693,8 @@ mod tests {
       L8, La8, Rgb8, Rgba8, L16, La16, Rgb16, Rgba16, Rgb32F, Rgba32F,
     ] {
       let check = |args: ImageTransformArgs, exif| {
-        let expected = args.output_metadata(13, 7, color, exif).unwrap();
         let mut image = DynamicImage::new(13, 7, color);
+        let expected = args.output_metadata(&image, exif).unwrap();
         apply_transforms(&mut image, &args, exif).unwrap();
         assert_eq!(
           expected,
@@ -2773,17 +2765,12 @@ mod tests {
       crop: Some((u32::MAX, 2, 3, 7)),
       ..Default::default()
     };
+    let image = DynamicImage::new_rgb8(7, 5);
     assert_eq!(
-      args
-        .output_metadata(7, 5, ColorType::Rgb8, Some(6))
-        .unwrap(),
+      args.output_metadata(&image, Some(6)).unwrap(),
       (0, 5, ColorType::Rgb8)
     );
-    assert!(
-      args
-        .output_metadata(7, 5, ColorType::Rgb8, Some(9))
-        .is_err()
-    );
+    assert!(args.output_metadata(&image, Some(9)).is_err());
   }
 
   #[test]
