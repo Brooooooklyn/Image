@@ -71,28 +71,23 @@ pub struct FastResizeOptions {
   pub fit: Option<ResizeFit>,
 }
 
-pub fn fast_resize<'env>(
-  img: &'env DynamicImage,
-  options: FastResizeOptions,
-) -> Result<Image<'env>> {
+pub fn fast_resize(img: DynamicImage, options: FastResizeOptions) -> Result<Image<'static>> {
   let width = img.width();
   let height = img.height();
-  let mut rgba8 = img.to_rgba8();
-  let mut src_image = Image::from_slice_u8(width, height, rgba8.as_mut(), fr::PixelType::U8x4)
-    .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
-
-  // Multiple RGB channels of source image by alpha channel
-  // (not required for the Nearest algorithm)
-  let alpha_mul_div = fr::MulDiv::default();
-  alpha_mul_div
-    .multiply_alpha_inplace(&mut src_image)
-    .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
+  // The caller owns a working image, separate from the Transformer's cached source.
+  let mut src_image = Image::from_vec_u8(
+    width,
+    height,
+    img.into_rgba8().into_raw(),
+    fr::PixelType::U8x4,
+  )
+  .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
 
   // Create container for data of destination image
   let mut dst_width = options.width;
   let mut dst_height = options
     .height
-    .unwrap_or_else(|| (options.width as f32 / img.width() as f32 * img.height() as f32) as u32);
+    .unwrap_or((options.width as f32 / width as f32 * height as f32) as u32);
 
   let mut resize_options = fr::ResizeOptions {
     algorithm: fr::ResizeAlg::Convolution(options.filter.unwrap_or_default().into()),
@@ -114,16 +109,81 @@ pub fn fast_resize<'env>(
   }
   let mut dst_image = Image::new(dst_width, dst_height, src_image.pixel_type());
 
-  // Create Resizer instance and resize source image
-  // into buffer of destination image
-  let mut resizer = fr::Resizer::new();
-  resizer
+  // Historically both this binding and the convolution premultiply and undo alpha.
+  // Preserve both rounding steps, but use the working pixels for the inner pass
+  // instead of letting the resizer allocate a second full-size alpha buffer.
+  // If either axis matches, Cover may be a pure crop. Let the resizer decide
+  // whether to skip its inner pass for direct copies in that case.
+  let passes = if width != dst_width && height != dst_height {
+    resize_options = resize_options.use_alpha(false);
+    2
+  } else {
+    1
+  };
+  let alpha = fr::MulDiv::default();
+  for _ in 0..passes {
+    alpha
+      .multiply_alpha_inplace(&mut src_image)
+      .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
+  }
+
+  fr::Resizer::new()
     .resize(&src_image, &mut dst_image, Some(&resize_options))
     .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
 
-  // Divide RGB channels of destination image by alpha
-  alpha_mul_div
-    .divide_alpha_inplace(&mut dst_image)
-    .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
+  for _ in 0..passes {
+    alpha
+      .divide_alpha_inplace(&mut dst_image)
+      .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
+  }
   Ok(dst_image)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn fast_resize_preserves_alpha_rounding() {
+    let pixels = image::RgbaImage::from_fn(17, 13, |x, y| {
+      let i = (y * 17 + x) as u8;
+      image::Rgba([i, 255 - i, 97, [0, 1, 17, 127, 254, 255][i as usize % 6]])
+    });
+    // Reference path: premultiply once and let fast_image_resize handle
+    // convolution alpha internally (or skip it for an exact copy).
+    let mut src =
+      Image::from_vec_u8(17, 13, pixels.clone().into_raw(), fr::PixelType::U8x4).unwrap();
+    let alpha = fr::MulDiv::default();
+    alpha.multiply_alpha_inplace(&mut src).unwrap();
+    for (width, height, fit) in [
+      (7, 5, ResizeFit::Fill),
+      (23, 19, ResizeFit::Fill),
+      (17, 13, ResizeFit::Fill),
+      (17, 7, ResizeFit::Fill),
+      (9, 13, ResizeFit::Cover),
+      (7, 5, ResizeFit::Cover),
+    ] {
+      let mut options = fr::ResizeOptions::default();
+      if matches!(fit, ResizeFit::Cover) {
+        options = options.fit_into_destination(Some((width as f64 / 2., height as f64 / 2.)));
+      }
+      let mut expected = Image::new(width, height, fr::PixelType::U8x4);
+      fr::Resizer::new()
+        .resize(&src, &mut expected, Some(&options))
+        .unwrap();
+      alpha.divide_alpha_inplace(&mut expected).unwrap();
+
+      let actual = fast_resize(
+        DynamicImage::ImageRgba8(pixels.clone()),
+        FastResizeOptions {
+          width,
+          height: Some(height),
+          fit: Some(fit),
+          filter: None,
+        },
+      )
+      .unwrap();
+      assert_eq!(actual.buffer(), expected.buffer(), "{width}x{height}");
+    }
+  }
 }

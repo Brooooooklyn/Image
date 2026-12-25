@@ -754,7 +754,7 @@ fn apply_transforms(
     }
   }
   if let Some(options) = args.fast_resize {
-    let resized_image = fast_resize(&*image, options)?;
+    let resized_image = fast_resize(std::mem::take(image), options)?;
     *image = DynamicImage::ImageRgba8(
       RgbaImage::from_raw(
         resized_image.width(),
