@@ -516,19 +516,15 @@ impl Task for MetadataTask {
   fn compute(&mut self) -> Result<Self::Output> {
     // Parse EXIF when explicitly requested OR when a rotate is pending (so the
     // orientation-aware dimensions below are correct), mirroring `EncodeTask`.
-    let meta = self
-      .dynamic_image
-      .get(self.with_exif || self.image_transform_args.rotate)?;
-    let (width, height, color_type) = self
-      .image_transform_args
-      .output_metadata(&meta.image, meta.orientation)?;
+    let args = &self.image_transform_args;
+    let meta = self.dynamic_image.get(self.with_exif || args.rotate)?;
+    let (width, height, color_type) = args.metadata(&meta.image, meta.orientation)?;
     // Decide the RETURNED EXIF/orientation (#158). Two concerns: (1) a pending
     // rotate forced us to parse EXIF above for swapped dims, but a
     // `with_exif=false` caller never requested it, so never leak it; (2) when a
     // rotate is staged it bakes the orientation into the previewed pixels, so the
     // returned orientation must be normalized (see the rotation branch below).
-    let rotation_applied =
-      self.image_transform_args.rotate || self.image_transform_args.orientation.is_some();
+    let rotation_applied = args.rotate || args.orientation.is_some();
     let (exif, orientation) = if rotation_applied {
       // A staged rotate bakes EXIF orientation into the pixels (the previewed dims
       // are already upright), so the encoded output carries no orientation —
@@ -639,22 +635,15 @@ struct ImageTransformArgs {
 
 impl ImageTransformArgs {
   fn resolved_orientation(&self, base: Option<u16>) -> Result<Option<Orientation>> {
-    match self.orientation {
-      Some(orientation) => Ok(Some(orientation)),
-      None if self.rotate => base.map(Orientation::try_from).transpose(),
-      None => Ok(None),
+    if self.rotate && self.orientation.is_none() {
+      return base.map(Orientation::try_from).transpose();
     }
+    Ok(self.orientation)
   }
 
-  // Follow apply_transforms in pipeline order without allocating a working image.
-  fn output_metadata(
-    &self,
-    image: &DynamicImage,
-    base_orientation: Option<u16>,
-  ) -> Result<(u32, u32, ColorType)> {
+  fn metadata(&self, image: &DynamicImage, exif: Option<u16>) -> Result<(u32, u32, ColorType)> {
     let (mut width, mut height, mut color) = (image.width(), image.height(), image.color());
-    let exif = self.resolved_orientation(base_orientation)?.map(u16::from);
-    if matches!(exif, Some(5..=8)) {
+    if matches!(self.resolved_orientation(exif)?.map(u16::from), Some(5..=8)) {
       std::mem::swap(&mut width, &mut height);
     }
     let mut resize = |w, h, fit: Option<ResizeFit>| {
@@ -672,8 +661,7 @@ impl ImageTransformArgs {
       color = ColorType::Rgba8;
     }
     if self.grayscale || self.opacity.is_some() {
-      // Color conversions depend on the pixel type. Run the same filters on
-      // an empty image so depth and alpha promotion stay in sync with encoding.
+      // An empty image follows the encoder's type conversions without touching pixels.
       let mut sample = DynamicImage::new(0, 0, color);
       apply_filters(&mut sample, self, false);
       color = sample.color();
@@ -729,11 +717,16 @@ fn apply_transforms(
       Orientation::Rotate270Cw => *image = image.rotate270(),
     }
   }
-  if let Some(opts) = args.resize {
-    let width = opts.width;
-    let height = resize_height(image.width(), image.height(), width, opts.height);
-    let filter = opts.filter.unwrap_or_default().into();
-    *image = match opts.fit.unwrap_or_default() {
+  if let Some(ResizeOptions {
+    width,
+    height,
+    filter,
+    fit,
+  }) = args.resize
+  {
+    let height = resize_height(image.width(), image.height(), width, height);
+    let filter = filter.unwrap_or_default().into();
+    *image = match fit.unwrap_or_default() {
       ResizeFit::Cover => image.resize_to_fill(width, height, filter),
       ResizeFit::Fill => image.resize_exact(width, height, filter),
       ResizeFit::Inside => image.resize(width, height, filter),
@@ -2694,7 +2687,7 @@ mod tests {
     ] {
       let check = |args: ImageTransformArgs, exif| {
         let mut image = DynamicImage::new(13, 7, color);
-        let expected = args.output_metadata(&image, exif).unwrap();
+        let expected = args.metadata(&image, exif).unwrap();
         apply_transforms(&mut image, &args, exif).unwrap();
         assert_eq!(
           expected,
@@ -2767,10 +2760,10 @@ mod tests {
     };
     let image = DynamicImage::new_rgb8(7, 5);
     assert_eq!(
-      args.output_metadata(&image, Some(6)).unwrap(),
+      args.metadata(&image, Some(6)).unwrap(),
       (0, 5, ColorType::Rgb8)
     );
-    assert!(args.output_metadata(&image, Some(9)).is_err());
+    assert!(args.metadata(&image, Some(9)).is_err());
   }
 
   #[test]
