@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import test from 'ava'
 import { decode } from 'blurhash'
 
-import { BlendMode, Gravity, JsColorType, ResizeFit, Transformer } from '../index.js'
+import { BlendMode, FastResizeFilter, Gravity, JsColorType, ResizeFit, Transformer } from '../index.js'
 
 const __DIRNAME = join(fileURLToPath(import.meta.url), '..')
 const ROOT_DIR = join(__DIRNAME, '..', '..', '..')
@@ -335,6 +335,34 @@ test('metadata() reflects fastResize dims + Rgba8 colorType (#158)', async (t) =
   t.is(meta.width, expected.width)
   t.is(meta.height, expected.height)
   t.is(meta.colorType, JsColorType.Rgba8)
+})
+
+// Colors must be weighted by alpha exactly once around the convolution, either by
+// `fast_image_resize` or by the binding, never by both. CI runs the Rust tests in `fast_resize.rs` on macOS only;
+// these two check the built addon on every target CI tests.
+test('fastResize() weights colors by alpha exactly once (#307)', async (t) => {
+  // 25% red + 75% blue by alpha: red = 255 * 64 / 256, blue = 255 * 192 / 256.
+  const pixels = Uint8Array.from([255, 0, 0, 64, 0, 0, 255, 192])
+  const raw = await Transformer.fromRgbaPixels(pixels, 2, 1)
+    .fastResize({ width: 1, height: 1, filter: FastResizeFilter.Box, fit: ResizeFit.Fill })
+    .rawPixels()
+  t.deepEqual([...raw], [64, 0, 191, 128])
+})
+
+test('fastResize() to the same size keeps translucent pixels untouched (#307)', async (t) => {
+  const pixels = Uint8Array.from([200, 100, 50, 0, 200, 100, 50, 7, 200, 100, 50, 128, 200, 100, 50, 255])
+  const raw = await Transformer.fromRgbaPixels(pixels, 2, 2).fastResize({ width: 2, height: 2 }).rawPixels()
+  t.deepEqual([...raw], [...pixels])
+})
+
+test('fastResize() Cover crops around the center on both axes (#308)', async (t) => {
+  // Each pixel stores its own column and row, so the output shows which ones were kept.
+  const ramp = (width, height) =>
+    Uint8Array.from(Array.from({ length: width * height }, (_, i) => [i % width, Math.floor(i / width), 0, 255]).flat())
+  const wide = await Transformer.fromRgbaPixels(ramp(6, 2), 6, 2).fastResize({ width: 2, height: 2 }).rawPixels()
+  t.deepEqual([wide[0], wide[1], wide[4], wide[5]], [2, 0, 3, 0], 'columns 2 and 3 of 6')
+  const tall = await Transformer.fromRgbaPixels(ramp(2, 6), 2, 6).fastResize({ width: 2, height: 2 }).rawPixels()
+  t.deepEqual([tall[0], tall[1], tall[8], tall[9]], [0, 2, 0, 3], 'rows 2 and 3 of 6')
 })
 
 test('metadata() reflects chained rotate().resize().crop() in order (#158)', async (t) => {
