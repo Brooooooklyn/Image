@@ -113,13 +113,13 @@ Transforms configure the pipeline and return `this`. Work is applied when readin
 | `crop(x, y, width, height)`                                | Cut out the bounding rectangle.                                                               |
 | `overlay(onTop: Uint8Array, x, y)`                         | Composite another encoded image at `(x, y)`.                                                  |
 | `composite(onTop: Uint8Array, options?: CompositeOptions)` | Place one overlay with blend, gravity, tiling and opacity options.                            |
-| `blur(sigma)`                                              | Gaussian blur; `sigma` controls the amount.                                                   |
-| `unsharpen(sigma, threshold)`                              | Unsharp mask sharpening.                                                                      |
+| `blur(sigma)`                                              | Gaussian blur; `sigma` controls the amount (0–1000).                                          |
+| `unsharpen(sigma, threshold)`                              | Unsharp mask sharpening; `sigma` as in `blur`.                                                |
 | `filter3x3(kernel: number[])`                              | Convolve with a 3×3 kernel (9 values).                                                        |
 | `grayscale()`                                              | Convert to grayscale.                                                                         |
 | `invert()`                                                 | Invert all colors.                                                                            |
 | `adjustContrast(contrast)`                                 | + increases contrast, − decreases.                                                            |
-| `brighten(brightness)`                                     | + brightens, − darkens.                                                                       |
+| `brighten(brightness)`                                     | + brightens, − darkens. A whole number: white is 255 (8-bit), 65535 (16-bit) or 1 (float).    |
 | `huerotate(hue)`                                           | Rotate hue by degrees (0/360 are no-ops), like CSS `hue-rotate()`.                            |
 | `opacity(factor)`                                          | Multiply the alpha channel by `factor` (0–1), like CSS `opacity`. Keeps the bit depth.        |
 

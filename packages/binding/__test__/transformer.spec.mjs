@@ -389,7 +389,9 @@ for (const method of ['resize', 'fastResize']) {
     // The one-row minimum is taller than the aspect ratio, so Cover would keep only the middle 10 columns.
     const pixels = Uint8Array.from(Array.from({ length: 200 }, (_, x) => [x, x, x, 255]).flat())
     const row = async (options) => {
-      const raw = await Transformer.fromRgbaPixels(pixels, 200, 1)[method]({ width: 10, ...options }).rawPixels()
+      const raw = await Transformer.fromRgbaPixels(pixels, 200, 1)
+        [method]({ width: 10, ...options })
+        .rawPixels()
       return Array.from(raw).filter((_, i) => i % 4 === 0)
     }
     const scaled = await row({ fit: ResizeFit.Fill })
@@ -420,6 +422,103 @@ for (const method of ['resize', 'fastResize']) {
     }
   })
 }
+
+// Each of these used to panic inside the encode task, which aborts the whole process.
+const FILTERS = {
+  grayscale: (t) => t.grayscale(),
+  blur: (t) => t.blur(1),
+  unsharpen: (t) => t.unsharpen(1, 0),
+  filter3x3: (t) => t.filter3x3([0, 1, 0, 1, 4, 1, 0, 1, 0]),
+  brighten: (t) => t.brighten(10),
+}
+
+for (const [name, filter] of Object.entries(FILTERS)) {
+  test(`${name}() accepts an empty image`, async (t) => {
+    for (const [width, height] of [
+      [0, 3],
+      [3, 0],
+      [0, 0],
+    ]) {
+      const image = () =>
+        filter(Transformer.fromRgbaPixels(new Uint8Array(16), 2, 2).resize({ width, height, fit: ResizeFit.Fill }))
+      t.is((await image().rawPixels()).length, 0)
+      await t.throwsAsync(image().png(), { message: /Zero (width|height) not allowed/ })
+    }
+  })
+}
+
+test('blur() and unsharpen() reject an invalid sigma', async (t) => {
+  const image = () =>
+    Transformer.fromRgbaPixels(
+      Uint8Array.from({ length: 64 }, (_, i) => i * 4),
+      4,
+      4,
+    )
+  for (const sigma of [-1, NaN, Infinity, -Infinity, 1001, 1e10, 1e300]) {
+    t.throws(() => image().blur(sigma), { code: 'InvalidArg', message: /sigma must be between 0 and 1000/ })
+    t.throws(() => image().unsharpen(sigma, 0), { code: 'InvalidArg', message: /sigma must be between 0 and 1000/ })
+  }
+  t.deepEqual(await image().blur(0).rawPixels(), await image().blur(0.8).rawPixels())
+  t.deepEqual(await image().unsharpen(0, 0).rawPixels(), await image().unsharpen(0.8, 0).rawPixels())
+  // Too small to reach the next pixel. This used to blank the first row and shift the others.
+  const source = await image().rawPixels()
+  for (const sigma of [1e-40, 0.01, 0.1, 0.2]) {
+    t.deepEqual(await image().blur(sigma).rawPixels(), source)
+    t.deepEqual(await image().unsharpen(sigma, 0).rawPixels(), source)
+  }
+})
+
+test('filter3x3() rejects a kernel that cannot be normalized', (t) => {
+  const image = Transformer.fromRgbaPixels(new Uint8Array(36).fill(200), 3, 3)
+  for (const value of [NaN, Infinity, 1e38, 1e-45]) {
+    t.throws(() => image.filter3x3(Array(9).fill(value)), {
+      code: 'InvalidArg',
+      message: /filter values must be finite/,
+    })
+  }
+  t.notThrows(() => image.filter3x3(Array(9).fill(0)).rawPixelsSync())
+})
+
+test('brighten() saturates instead of wrapping around', async (t) => {
+  const image = () => Transformer.fromRgbaPixels(new Uint8Array([1, 100, 200, 77]), 1, 1)
+  t.deepEqual([...(await image().brighten(2147483647).rawPixels())], [255, 255, 255, 77])
+  t.deepEqual([...(await image().brighten(-2147483648).rawPixels())], [0, 0, 0, 77])
+})
+
+test('brighten() and unsharpen() keep the detail of float images', async (t) => {
+  // Radiance HDR stores mantissa * 2^(exponent - 136).
+  const hdr = (...pixels) =>
+    new Transformer(
+      Buffer.concat([
+        Buffer.from(`#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X ${pixels.length}\n`),
+        Buffer.from(pixels.flat()),
+      ]),
+    )
+  const floats = async (image) => {
+    const raw = await image.rawPixels()
+    return [...new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.length))]
+  }
+  const gray = (mantissa, exponent) => [mantissa, mantissa, mantissa, exponent]
+  // The last pixel does not fit in an i32.
+  const image = () => hdr([128, 64, 32, 128], [192, 128, 64, 129], gray(128, 255))
+  const source = await floats(image())
+  t.deepEqual(source.slice(0, 6), [0.5, 0.25, 0.125, 1.5, 1, 0.5])
+  t.true(source[6] > 1e37)
+  t.deepEqual(await floats(image().brighten(0)), source)
+  t.deepEqual((await floats(image().brighten(1))).slice(0, 6), [1.5, 1.25, 1.125, 2.5, 2, 1.5])
+  t.deepEqual((await floats(image().brighten(-1))).slice(0, 6), [0, 0, 0, 0.5, 0, 0])
+  t.is((await floats(image().unsharpen(1, 0))).length, 9)
+
+  const step = () => hdr(gray(128, 128), gray(128, 128), gray(128, 131), gray(128, 131))
+  const before = await floats(step())
+  t.deepEqual(
+    before,
+    [0.5, 0.5, 4, 4].flatMap((v) => [v, v, v]),
+  )
+  const after = await floats(step().unsharpen(0.8, 0))
+  t.true(after[3] < 0.5 && after[6] > 4, 'the edge is steeper')
+  t.deepEqual(await floats(step().unsharpen(0.8, 4)), before, 'no difference is above the threshold')
+})
 
 test('grayscale().avif() keeps transparency', async (t) => {
   // Large flat halves, so lossy AVIF cannot blur the alpha at the sampled pixels.
@@ -752,9 +851,12 @@ test('composite Gravity.SouthEast places the overlay bottom-right (#138)', async
 test('composite clearing modes clear pixels outside a sub-base overlay (sharp parity #138)', async (t) => {
   // sharp places the overlay on a full transparent canvas; DestIn keeps dest only where the overlay
   // covers, clearing the rest to transparent. RGBA base so the output keeps alpha.
-  const W = 4, H = 4
+  const W = 4,
+    H = 4
   const base = new Uint8Array(W * H * 4)
-  for (let i = 0; i < W * H; i++) { base.set([20 + i * 10, 200 - i * 8, 50 + i * 5, 255], i * 4) }
+  for (let i = 0; i < W * H; i++) {
+    base.set([20 + i * 10, 200 - i * 8, 50 + i * 5, 255], i * 4)
+  }
   const overlay = await Transformer.fromRgbaPixels(Uint8Array.from([255, 255, 255, 255]), 1, 1).png()
   const raw = await Transformer.fromRgbaPixels(base.slice(), W, H)
     .composite(overlay, { left: 0, top: 0, blend: BlendMode.DestIn })
@@ -812,9 +914,18 @@ test('composite Dest preserves destination color stored under alpha 0 (#138)', a
   const n = 8
   const base = Uint8Array.from(Array.from({ length: n * n }, () => [200, 100, 50, 0]).flat())
   const top = await Transformer.fromRgbaPixels(
-    Uint8Array.from(Array.from({ length: n * n }, () => [255, 255, 255, 255]).flat()), n, n).png()
-  const raw = await Transformer.fromRgbaPixels(base, n, n).composite(top, { left: 0, top: 0, blend: BlendMode.Dest }).rawPixels()
-  t.deepEqual(Array.from(raw.slice(0, 4)), [200, 100, 50, 0], `Dest must preserve color under alpha 0, got [${raw.slice(0,4)}]`)
+    Uint8Array.from(Array.from({ length: n * n }, () => [255, 255, 255, 255]).flat()),
+    n,
+    n,
+  ).png()
+  const raw = await Transformer.fromRgbaPixels(base, n, n)
+    .composite(top, { left: 0, top: 0, blend: BlendMode.Dest })
+    .rawPixels()
+  t.deepEqual(
+    Array.from(raw.slice(0, 4)),
+    [200, 100, 50, 0],
+    `Dest must preserve color under alpha 0, got [${raw.slice(0, 4)}]`,
+  )
 })
 
 test('composite alpha persists across an interleaved legacy overlay() on a no-alpha base (#138)', async (t) => {
@@ -827,9 +938,9 @@ test('composite alpha persists across an interleaved legacy overlay() on a no-al
   const red50 = await Transformer.fromRgbaPixels(fill(40, [255, 0, 0, 128]), 40, 40).png()
   const green = await Transformer.fromRgbaPixels(fill(40, [0, 255, 0, 255]), 40, 40).png()
   const raw = await new Transformer(baseJpeg)
-    .composite(opaque, { left: 0, top: 0, blend: BlendMode.DestOut })  // punch a transparent hole
-    .overlay(red50, 0, 0)                                              // legacy overlay sees the hole
-    .composite(green, { left: 0, top: 0, blend: BlendMode.DestOver })  // fills behind -> green shows
+    .composite(opaque, { left: 0, top: 0, blend: BlendMode.DestOut }) // punch a transparent hole
+    .overlay(red50, 0, 0) // legacy overlay sees the hole
+    .composite(green, { left: 0, top: 0, blend: BlendMode.DestOver }) // fills behind -> green shows
     .rawPixels()
   // Green must show through (DestOver filled the still-translucent area). The old per-item-flatten
   // bug gave [128,0,0] (green lost). sharp gives ~[128,126,0]; allow tolerance.

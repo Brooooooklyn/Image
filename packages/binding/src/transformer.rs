@@ -682,16 +682,21 @@ impl ImageTransformArgs {
       color = ColorType::Rgba8;
     }
     if self.grayscale || self.opacity.is_some() {
-      // An empty image follows the encoder's type conversions without touching pixels.
-      let mut sample = DynamicImage::new(0, 0, color);
-      apply_filters(&mut sample, self, false);
-      color = sample.color();
+      color = self.filtered_color(color);
     }
     if let Some((x, y, w, h)) = self.crop {
       width = w.min(width.saturating_sub(x));
       height = h.min(height.saturating_sub(y));
     }
     Ok((width, height, color))
+  }
+
+  /// The color type after the staged filters.
+  fn filtered_color(&self, color: ColorType) -> ColorType {
+    // An empty image follows the encoder's type conversions without touching pixels.
+    let mut sample = DynamicImage::new(0, 0, color);
+    apply_filters(&mut sample, self, false);
+    sample.color()
   }
 
   /// No staged transform — the encode pipeline only reads the image, so it can borrow the
@@ -771,7 +776,14 @@ fn apply_transforms(
     );
   }
 
-  apply_filters(image, args, true);
+  if image.width() == 0 || image.height() == 0 {
+    // The filters in `image` read the first pixel even when there is none. That panics, and a panic
+    // in a task aborts the process.
+    let color = args.filtered_color(image.color());
+    *image = DynamicImage::new(image.width(), image.height(), color);
+  } else {
+    apply_filters(image, args, true);
+  }
   if let Some((x, y, width, height)) = args.crop {
     *image = image.crop_imm(x, y, width, height);
   }
@@ -797,16 +809,16 @@ fn apply_filters(image: &mut DynamicImage, args: &ImageTransformArgs, for_encode
       apply_contrast(image, contrast);
     }
     if let Some(blur) = args.blur {
-      *image = image.blur(blur);
+      apply_blur(image, blur);
     }
     if let Some((sigma, threshold)) = args.unsharpen {
-      *image = image.unsharpen(sigma, threshold);
+      apply_unsharpen(image, sigma, threshold);
     }
     if let Some(filter) = args.filter3x3 {
       *image = image.filter3x3(filter.as_ref());
     }
     if let Some(brighten) = args.brightness {
-      *image = image.brighten(brighten);
+      apply_brighten(image, brighten);
     }
     if let Some(hue) = args.huerotate {
       apply_huerotate(image, hue);
@@ -1327,21 +1339,21 @@ impl Transformer {
 
   #[napi]
   /// Performs a Gaussian blur on this image.
-  /// `sigma` is a measure of how much to blur by.
-  pub fn blur(&mut self, sigma: f64) -> &Self {
-    self.image_transform_args.blur = Some(sigma as f32);
-    self
+  /// `sigma` is a measure of how much to blur by. It must be between 0 and 1000, and 0 means 0.8.
+  pub fn blur(&mut self, sigma: f64) -> Result<&Self> {
+    self.image_transform_args.blur = Some(blur_sigma(sigma)?);
+    Ok(self)
   }
 
   #[napi]
   /// Performs an unsharpen mask on this image.
-  /// `sigma` is the amount to blur the image by.
+  /// `sigma` is the amount to blur the image by. It must be between 0 and 1000, and 0 means 0.8.
   /// `threshold` is a control of how much to sharpen.
   ///
   /// See <https://en.wikipedia.org/wiki/Unsharp_masking#Digital_unsharp_masking>
-  pub fn unsharpen(&mut self, sigma: f64, threshold: i32) -> &Self {
-    self.image_transform_args.unsharpen = Some((sigma as f32, threshold));
-    self
+  pub fn unsharpen(&mut self, sigma: f64, threshold: i32) -> Result<&Self> {
+    self.image_transform_args.unsharpen = Some((blur_sigma(sigma)?, threshold));
+    Ok(self)
   }
 
   #[napi(js_name = "filter3x3")]
@@ -1353,17 +1365,17 @@ impl Transformer {
         "filter must be 3 x 3".to_owned(),
       ));
     }
-    self.image_transform_args.filter3x3 = Some([
-      kernel[0] as f32,
-      kernel[1] as f32,
-      kernel[2] as f32,
-      kernel[3] as f32,
-      kernel[4] as f32,
-      kernel[5] as f32,
-      kernel[6] as f32,
-      kernel[7] as f32,
-      kernel[8] as f32,
-    ]);
+    let kernel: [f32; 9] = std::array::from_fn(|i| kernel[i] as f32);
+    // `image` divides by the sum of the kernel and panics when a sample ends up as NaN.
+    let sum: f32 = kernel.iter().sum();
+    let magnitude: f32 = kernel.iter().map(|k| k.abs()).sum();
+    if !(magnitude * 1e5).is_finite() || (sum != 0.0 && !sum.recip().is_finite()) {
+      return Err(Error::new(
+        Status::InvalidArg,
+        "filter values must be finite and not extremely large or small".to_owned(),
+      ));
+    }
+    self.image_transform_args.filter3x3 = Some(kernel);
     Ok(self)
   }
 
@@ -1378,7 +1390,8 @@ impl Transformer {
 
   #[napi]
   /// Brighten the pixels of this image.
-  /// `value` is the amount to brighten each pixel by.
+  /// `value` is the amount to brighten each pixel by, as a whole number. White is 255 for 8-bit
+  /// images, 65535 for 16-bit images and 1 for float images.
   /// Negative values decrease the brightness and positive values increase it.
   pub fn brighten(&mut self, brightness: i32) -> &Self {
     self.image_transform_args.brightness = Some(brightness);
@@ -1737,6 +1750,33 @@ impl Transformer {
     output.into_buffer_slice(env)
   }
 }
+/// `image` panics on a sigma that is negative or not finite. The kernel grows with sigma, so a huge
+/// one runs out of memory or never finishes.
+fn blur_sigma(sigma: f64) -> Result<f32> {
+  if !(0.0..=1000.0).contains(&sigma) {
+    return Err(Error::new(
+      Status::InvalidArg,
+      "sigma must be between 0 and 1000".to_owned(),
+    ));
+  }
+  Ok(sigma as f32)
+}
+
+/// Blur `image`, unless `sigma` is too small to reach the next pixel. All kernel weights but the
+/// center round to zero then, and `image` blanks the first row and shifts the others.
+fn apply_blur(image: &mut DynamicImage, sigma: f32) {
+  let smallest = match image.color() {
+    ColorType::Rgb32F | ColorType::Rgba32F => SMALLEST_FLOAT_SIGMA,
+    // Integer images use 15-bit weights.
+    _ => 0.22,
+  };
+  if sigma == 0.0 || sigma >= smallest {
+    *image = image.blur(sigma);
+  }
+}
+
+const SMALLEST_FLOAT_SIGMA: f32 = 0.08;
+
 /// Adjust the contrast of `image`'s color/luma channels by `contrast`, preserving bit
 /// depth and the alpha channel.
 ///
@@ -1774,6 +1814,73 @@ fn apply_contrast(image: &mut DynamicImage, contrast: f32) {
     DynamicImage::ImageRgba32F(buf) => {
       for pixel in buf.pixels_mut() {
         *pixel = pixel.map_with_alpha(|c| curve(c, 1.0), |a| a);
+      }
+    }
+    _ => {}
+  }
+}
+
+/// Clamp negative light to 0 and keep everything else, including NaN and HDR values above 1.0.
+fn non_negative(value: f32) -> f32 {
+  if value < 0.0 { 0.0 } else { value }
+}
+
+/// Add `value` to `image`'s color/luma channels, leaving alpha untouched.
+///
+/// `image`'s `brighten` converts every sample to `i32`. That panics on NaN and on float samples
+/// outside the `i32` range, and turns all others black or white. Float images are handled here
+/// instead, in the same unit (1.0 is white).
+fn apply_brighten(image: &mut DynamicImage, value: i32) {
+  let float = |c: f32| non_negative(c + value as f32);
+  match image {
+    DynamicImage::ImageRgb32F(buf) => {
+      for pixel in buf.pixels_mut() {
+        *pixel = pixel.map_with_alpha(float, |a| a);
+      }
+    }
+    DynamicImage::ImageRgba32F(buf) => {
+      for pixel in buf.pixels_mut() {
+        *pixel = pixel.map_with_alpha(float, |a| a);
+      }
+    }
+    // Anything past the `u16` range saturates too, and could overflow the crate's `i32` sum.
+    _ => *image = image.brighten(value.clamp(-65535, 65535)),
+  }
+}
+
+/// Sharpen `image` with an unsharp mask.
+///
+/// `image`'s `unsharpen` converts samples to `i32` too, so float images are handled here for the
+/// same reasons as in `apply_brighten`.
+fn apply_unsharpen(image: &mut DynamicImage, sigma: f32, threshold: i32) {
+  // The default of `image`'s `blur`. Its `unsharpen` panics on 0.
+  let sigma = if sigma == 0.0 { 0.8 } else { sigma };
+  if sigma < SMALLEST_FLOAT_SIGMA {
+    // It blurs integer images as floats, too. See `apply_blur`.
+    return;
+  }
+  if !matches!(image.color(), ColorType::Rgb32F | ColorType::Rgba32F) {
+    *image = image.unsharpen(sigma, threshold);
+    return;
+  }
+  let sharpen = |c: f32, blurred: f32| {
+    let diff = c - blurred;
+    if diff.abs() > threshold as f32 {
+      non_negative(c + diff)
+    } else {
+      c
+    }
+  };
+  match (image.blur(sigma), image) {
+    (DynamicImage::ImageRgb32F(blurred), DynamicImage::ImageRgb32F(buf)) => {
+      for (pixel, blurred) in buf.pixels_mut().zip(blurred.pixels()) {
+        *pixel = pixel.map2(blurred, sharpen);
+      }
+    }
+    (DynamicImage::ImageRgba32F(blurred), DynamicImage::ImageRgba32F(buf)) => {
+      for (pixel, blurred) in buf.pixels_mut().zip(blurred.pixels()) {
+        *pixel = pixel.map2(blurred, sharpen);
+        pixel[3] = pixel[3].min(1.0);
       }
     }
     _ => {}
@@ -2652,9 +2759,10 @@ mod tests {
   }
 
   use super::{
-    BlendMode, Gravity, ImageTransformArgs, apply_composite, apply_contrast, apply_huerotate,
-    apply_opacity, apply_transforms, composite_into_u8, composite_into_u16, composite_step,
-    finalize_composite, for_each_placement, resolve_position,
+    BlendMode, Gravity, ImageTransformArgs, apply_blur, apply_brighten, apply_composite,
+    apply_contrast, apply_huerotate, apply_opacity, apply_transforms, apply_unsharpen,
+    composite_into_u8, composite_into_u16, composite_step, finalize_composite, for_each_placement,
+    resolve_position,
   };
   use image::{ColorType, DynamicImage, ImageBuffer, RgbImage, Rgba, RgbaImage};
 
@@ -2745,6 +2853,158 @@ mod tests {
       (0, 5, ColorType::Rgb8)
     );
     assert!(args.metadata(&image, Some(9)).is_err());
+  }
+
+  #[test]
+  fn filters_keep_the_size_and_color_of_an_empty_image() {
+    use ColorType::*;
+
+    let filters = ImageTransformArgs {
+      invert: true,
+      contrast: Some(10.0),
+      blur: Some(1.0),
+      unsharpen: Some((1.0, 0)),
+      filter3x3: Some([1.0; 9]),
+      brightness: Some(1),
+      huerotate: Some(90),
+      ..Default::default()
+    };
+    for color in [
+      L8, La8, Rgb8, Rgba8, L16, La16, Rgb16, Rgba16, Rgb32F, Rgba32F,
+    ] {
+      for (width, height) in [(0, 0), (0, 3), (3, 0)] {
+        for (grayscale, opacity) in [(false, None), (true, None), (true, Some(0.5))] {
+          let args = ImageTransformArgs {
+            grayscale,
+            opacity,
+            ..filters.clone()
+          };
+          let mut image = DynamicImage::new(width, height, color);
+          let expected = args.metadata(&image, None).unwrap();
+          apply_transforms(&mut image, &args, None).unwrap();
+          assert_eq!((image.width(), image.height(), image.color()), expected);
+          assert_eq!((image.width(), image.height()), (width, height));
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn tiny_sigmas_leave_the_image_alone() {
+    use ColorType::*;
+
+    let source = DynamicImage::ImageRgba8(ImageBuffer::from_fn(5, 4, |x, y| {
+      image::Rgba([(x * 60) as u8, (y * 80) as u8, 130, 255 - (x * y * 9) as u8])
+    }));
+    for color in [
+      L8, La8, Rgb8, Rgba8, L16, La16, Rgb16, Rgba16, Rgb32F, Rgba32F,
+    ] {
+      let source = match color {
+        L8 => source.to_luma8().into(),
+        La8 => source.to_luma_alpha8().into(),
+        Rgb8 => source.to_rgb8().into(),
+        Rgba8 => source.clone(),
+        L16 => source.to_luma16().into(),
+        La16 => source.to_luma_alpha16().into(),
+        Rgb16 => source.to_rgb16().into(),
+        Rgba16 => source.to_rgba16().into(),
+        Rgb32F => source.to_rgb32f().into(),
+        _ => DynamicImage::from(source.to_rgba32f()),
+      };
+      for sigma in [
+        1e-40, 1e-3, 0.05, 0.07, 0.08, 0.1, 0.2, 0.21, 0.219, 0.22, 0.23,
+      ] {
+        let mut blurred = source.clone();
+        apply_blur(&mut blurred, sigma);
+        let mut sharpened = source.clone();
+        apply_unsharpen(&mut sharpened, sigma, 0);
+        for out in [blurred, sharpened] {
+          assert_eq!(out.color(), color);
+          for (a, b) in out.to_rgba32f().iter().zip(source.to_rgba32f().iter()) {
+            assert!((a - b).abs() < 0.005, "{color:?} {sigma}: {a} vs {b}");
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn brighten_matches_the_image_crate_for_integers_and_keeps_float_detail() {
+    let bytes = (0..=255).collect::<Vec<u8>>();
+    let rgba8 = DynamicImage::ImageRgba8(ImageBuffer::from_raw(8, 8, bytes.clone()).unwrap());
+    let words = bytes.iter().map(|b| u16::from(*b) * 257).collect();
+    let rgba16 = DynamicImage::ImageRgba16(ImageBuffer::from_raw(8, 8, words).unwrap());
+    for image in [rgba8, rgba16] {
+      for value in [-70000, -40, 0, 1, 40, 5000, 70000] {
+        let mut brightened = image.clone();
+        apply_brighten(&mut brightened, value);
+        assert_eq!(brightened, image.brighten(value), "{value}");
+      }
+      // The sum in the crate overflows here.
+      let mut white = image.clone();
+      apply_brighten(&mut white, i32::MAX);
+      assert_eq!(white, image.brighten(70000));
+    }
+
+    let samples = vec![0.25f32, 2.0, 3e9, 7.0, f32::NAN, f32::INFINITY, -4.0, 0.5];
+    let mut image = DynamicImage::ImageRgba32F(ImageBuffer::from_raw(2, 1, samples).unwrap());
+    apply_brighten(&mut image, 1);
+    let out = image.as_rgba32f().unwrap().as_raw();
+    assert_eq!(out[..4], [1.25, 3.0, 3e9, 7.0]);
+    assert!(out[4].is_nan());
+    assert_eq!(out[5..], [f32::INFINITY, 0.0, 0.5]);
+  }
+
+  #[test]
+  fn unsharpen_matches_the_image_crate_for_integers_and_keeps_float_detail() {
+    let mut rgb8 = DynamicImage::ImageRgb8(ImageBuffer::from_fn(9, 7, |x, y| {
+      image::Rgb([(x * 28) as u8, (y * 36) as u8, ((x ^ y) * 16) as u8])
+    }));
+    let expected = rgb8.unsharpen(1.5, 3);
+    apply_unsharpen(&mut rgb8, 1.5, 3);
+    assert_eq!(rgb8, expected);
+
+    // A step from 0.25 to 4.0 in every channel, alpha from 0.25 to 1.0.
+    let source = DynamicImage::ImageRgba32F(ImageBuffer::from_fn(6, 1, |x, _| {
+      let v: f32 = if x < 3 { 0.25 } else { 4.0 };
+      image::Rgba([v, v, v, v.min(1.0)])
+    }));
+    let blurred = source.blur(0.8).to_rgba32f();
+    let mut image = source.clone();
+    apply_unsharpen(&mut image, 0.8, 0);
+    let input = source.as_rgba32f().unwrap();
+    for (x, y, pixel) in image.as_rgba32f().unwrap().enumerate_pixels() {
+      let (before, blurred) = (input.get_pixel(x, y), blurred.get_pixel(x, y));
+      for i in 0..4 {
+        let sharp = (2.0 * before[i] - blurred[i]).max(0.0);
+        let sharp = if i == 3 { sharp.min(1.0) } else { sharp };
+        assert!(
+          (pixel[i] - sharp).abs() < 1e-5,
+          "{x} {i}: {} vs {sharp}",
+          pixel[i]
+        );
+      }
+    }
+    assert!(image.as_rgba32f().unwrap().get_pixel(3, 0)[0] > 4.0);
+
+    // No difference is above the threshold.
+    let mut same = source.clone();
+    apply_unsharpen(&mut same, 0.8, 4);
+    assert_eq!(same, source);
+
+    for sample in [
+      f32::NAN,
+      f32::INFINITY,
+      f32::NEG_INFINITY,
+      f32::MAX,
+      f32::MIN,
+    ] {
+      let mut image = DynamicImage::ImageRgb32F(
+        ImageBuffer::from_raw(2, 1, vec![sample, 1.0, 0.5, 1.0, sample, 0.5]).unwrap(),
+      );
+      apply_unsharpen(&mut image, 1.0, 0);
+      assert_eq!(image.color(), ColorType::Rgb32F);
+    }
   }
 
   #[test]
