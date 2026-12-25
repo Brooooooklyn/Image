@@ -198,4 +198,23 @@ mod tests {
       );
     }
   }
+
+  #[test]
+  fn fast_resize_cover_interpolates_half_pixel_center() {
+    // A 17 -> 10 crop starts at 3.5. Rounding to either column loses the midpoint.
+    let pixels = RgbaImage::from_fn(17, 13, |x, _| Rgba([x as u8 * 10, 0, 0, 255]));
+    let image = DynamicImage::ImageRgba8(pixels);
+    let result = fast_resize(
+      &image,
+      FastResizeOptions {
+        width: 10,
+        height: Some(13),
+        filter: Some(FastResizeFilter::Bilinear),
+        fit: Some(ResizeFit::Cover),
+      },
+    )
+    .unwrap();
+    let expected = RgbaImage::from_fn(10, 13, |x, _| Rgba([35 + x as u8 * 10, 0, 0, 255]));
+    assert_eq!(result.buffer(), expected.as_raw());
+  }
 }
