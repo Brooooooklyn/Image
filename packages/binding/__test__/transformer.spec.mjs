@@ -421,6 +421,21 @@ for (const method of ['resize', 'fastResize']) {
   })
 }
 
+test('grayscale().avif() keeps transparency', async (t) => {
+  // Large flat halves, so lossy AVIF cannot blur the alpha at the sampled pixels.
+  const size = 64
+  const pixels = Uint8Array.from(
+    Array.from({ length: size * size }, (_, i) => [200, 100, 50, i % size < size / 2 ? 0 : 255]).flat(),
+  )
+  const avif = await Transformer.fromRgbaPixels(pixels, size, size).grayscale().avif({ speed: 10, threads: 1 })
+  const decoded = new Transformer(avif)
+  t.is((await decoded.metadata()).colorType, JsColorType.Rgba8)
+  const raw = await decoded.rawPixels()
+  const alphaAt = (x, y) => raw[(y * size + x) * 4 + 3]
+  t.is(alphaAt(8, 32), 0)
+  t.is(alphaAt(56, 32), 255)
+})
+
 test('metadata() reflects chained rotate().resize().crop() in order (#158)', async (t) => {
   const buffer = await fs.readFile(join(ORIENTATION_DIR, 'orientation_6.jpg'))
   const expected = await roundTripMeta(await new Transformer(buffer).rotate().resize(300).crop(10, 10, 100, 80).png())
