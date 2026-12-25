@@ -311,6 +311,20 @@ pub(crate) struct ThreadsafeDynamicImage {
   image: Mutex<Option<ImageMetaData>>,
 }
 
+// Rust's contended Mutex::lock uses memory.atomic.wait32, which traps on
+// the browser main thread. Workers and Node WASI can still wait normally.
+#[cfg(any(target_os = "wasi", test))]
+fn try_lock_image_cache(
+  cache: &Mutex<Option<ImageMetaData>>,
+) -> Result<MutexGuard<'_, Option<ImageMetaData>>> {
+  cache.try_lock().map_err(|err| match err {
+    std::sync::TryLockError::WouldBlock => Error::from_reason(
+      "Image cache is busy. Await the pending operation before making a synchronous call.",
+    ),
+    std::sync::TryLockError::Poisoned(_) => Error::from_reason("Image cache poisoned"),
+  })
+}
+
 impl ThreadsafeDynamicImage {
   fn new(input: Arc<Uint8Array>) -> Self {
     Self {
@@ -319,11 +333,25 @@ impl ThreadsafeDynamicImage {
     }
   }
 
-  fn get(&self, with_exif: bool) -> Result<MutexGuard<'_, Option<ImageMetaData>>> {
-    let mut image = self
+  fn lock_cache(&self) -> Result<MutexGuard<'_, Option<ImageMetaData>>> {
+    #[cfg(target_os = "wasi")]
+    {
+      unsafe extern "C" {
+        fn _emnapi_is_main_browser_thread() -> i32;
+      }
+      // SAFETY: emnapi supplies this parameterless query on the WASI host.
+      if unsafe { _emnapi_is_main_browser_thread() } != 0 {
+        return try_lock_image_cache(&self.image);
+      }
+    }
+    self
       .image
       .lock()
-      .map_err(|_| Error::from_reason("Image cache poisoned"))?;
+      .map_err(|_| Error::from_reason("Image cache poisoned"))
+  }
+
+  fn get(&self, with_exif: bool) -> Result<MutexGuard<'_, Option<ImageMetaData>>> {
+    let mut image = self.lock_cache()?;
     let mut exif = HashMap::new();
     let mut orientation = None;
     match image.as_mut() {
@@ -2574,6 +2602,16 @@ fn parse_exif(
 mod tests {
   use super::DetectedFormat;
   use image::ImageFormat;
+
+  #[test]
+  fn browser_cache_contention_is_recoverable() {
+    let cache = std::sync::Mutex::new(None);
+    let pending = cache.lock().unwrap();
+    let err = super::try_lock_image_cache(&cache).err().unwrap();
+    assert!(err.reason.contains("Image cache is busy"));
+    drop(pending);
+    assert!(super::try_lock_image_cache(&cache).is_ok());
+  }
 
   #[test]
   fn standard_as_str_matches_lowercase_debug() {
