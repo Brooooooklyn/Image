@@ -11,6 +11,12 @@ export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-was
 
 export declare class Transformer {
   constructor(input: Uint8Array)
+  /**
+   * Create a single-use pipeline with the same transforms as new Transformer(input).
+   * Metadata reads are allowed until the first encode or raw pixel request.
+   * That request consumes the pipeline even on failure or cancellation.
+   */
+  static once(input: Uint8Array): Transformer
   /** Support CSS3 color, e.g. rgba(255, 255, 255, .8) */
   static fromSvg(input: string | Uint8Array, background?: string | undefined | null): Transformer
   static fromRgbaPixels(input: Uint8Array | Uint8ClampedArray, width: number, height: number): Transformer
