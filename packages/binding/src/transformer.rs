@@ -1,6 +1,7 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use image::imageops::overlay;
 use image::{
@@ -297,41 +298,62 @@ impl DetectedFormat {
 }
 
 pub(crate) struct ImageMetaData {
-  pub(crate) image: DynamicImage,
+  pub(crate) image: Arc<DynamicImage>,
   pub(crate) exif: HashMap<String, String>,
   pub(crate) orientation: Option<u16>,
   pub(crate) format: DetectedFormat,
   pub(crate) has_parsed_exif: bool,
 }
 
-/// `env` from `Node.js` can ensure the thread safe.
 pub(crate) struct ThreadsafeDynamicImage {
   raw: Arc<Uint8Array>,
-  image: *mut Option<ImageMetaData>,
+  image: Mutex<Option<ImageMetaData>>,
 }
 
-impl Drop for ThreadsafeDynamicImage {
-  fn drop(&mut self) {
-    unsafe {
-      drop(Box::from_raw(self.image));
-    }
-  }
+// Rust's contended Mutex::lock uses memory.atomic.wait32, which traps on
+// the browser main thread. Workers and Node WASI can still wait normally.
+#[cfg(any(target_os = "wasi", test))]
+fn try_lock_image_cache(
+  cache: &Mutex<Option<ImageMetaData>>,
+) -> Result<MutexGuard<'_, Option<ImageMetaData>>> {
+  cache.try_lock().map_err(|err| match err {
+    std::sync::TryLockError::WouldBlock => Error::from_reason(
+      "Image cache is busy. Await the pending operation before making a synchronous call.",
+    ),
+    std::sync::TryLockError::Poisoned(_) => Error::from_reason("Image cache poisoned"),
+  })
 }
 
 impl ThreadsafeDynamicImage {
   fn new(input: Arc<Uint8Array>) -> Self {
-    ThreadsafeDynamicImage {
-      image: Box::into_raw(Box::new(None)),
+    Self {
+      image: Mutex::new(None),
       raw: input,
     }
   }
 
-  #[allow(clippy::mut_from_ref)]
-  pub(crate) fn get(&self, with_exif: bool) -> Result<&mut ImageMetaData> {
-    let image = Box::leak(unsafe { Box::from_raw(self.image) });
+  fn lock_cache(&self) -> Result<MutexGuard<'_, Option<ImageMetaData>>> {
+    #[cfg(target_os = "wasi")]
+    {
+      unsafe extern "C" {
+        fn _emnapi_is_main_browser_thread() -> i32;
+      }
+      // SAFETY: emnapi supplies this parameterless query on the WASI host.
+      if unsafe { _emnapi_is_main_browser_thread() } != 0 {
+        return try_lock_image_cache(&self.image);
+      }
+    }
+    self
+      .image
+      .lock()
+      .map_err(|_| Error::from_reason("Image cache poisoned"))
+  }
+
+  fn get(&self, with_exif: bool) -> Result<MutexGuard<'_, Option<ImageMetaData>>> {
+    let mut image = self.lock_cache()?;
     let mut exif = HashMap::new();
     let mut orientation = None;
-    match image {
+    match image.as_mut() {
       None => {
         let input_buf = self.raw.as_ref();
         // Sniff HEIC first: it shares the ISOBMFF container with AVIF but `image`'s
@@ -408,7 +430,7 @@ impl ThreadsafeDynamicImage {
           orientation = _orientation;
         }
         image.replace(ImageMetaData {
-          image: dynamic_image,
+          image: Arc::new(dynamic_image),
           exif,
           orientation,
           format: detected_format,
@@ -417,7 +439,6 @@ impl ThreadsafeDynamicImage {
           // skip parsing, and silently drop the orientation. See issue #199.
           has_parsed_exif: with_exif,
         });
-        Ok(image.as_mut().unwrap())
       }
       Some(res) => {
         // `parse_exif` only applies to image-crate formats; HEIC has no underlying
@@ -432,14 +453,11 @@ impl ThreadsafeDynamicImage {
           }
           res.has_parsed_exif = true;
         }
-        Ok(res)
       }
     }
+    Ok(image)
   }
 }
-
-unsafe impl Send for ThreadsafeDynamicImage {}
-unsafe impl Sync for ThreadsafeDynamicImage {}
 
 #[napi]
 pub enum JsColorType {
@@ -517,7 +535,8 @@ impl Task for MetadataTask {
     // Parse EXIF when explicitly requested OR when a rotate is pending (so the
     // orientation-aware dimensions below are correct), mirroring `EncodeTask`.
     let args = &self.image_transform_args;
-    let meta = self.dynamic_image.get(self.with_exif || args.rotate)?;
+    let cache = self.dynamic_image.get(self.with_exif || args.rotate)?;
+    let meta = cache.as_ref().unwrap();
     let (width, height, color_type) = args.metadata(&meta.image, meta.orientation)?;
     // Decide the RETURNED EXIF/orientation (#158). Two concerns: (1) a pending
     // rotate forced us to parse EXIF above for swapped dims, but a
@@ -841,16 +860,24 @@ impl Task for EncodeTask {
   type JsValue = Buffer;
 
   fn compute(&mut self) -> Result<Self::Output> {
-    let meta = self.image.get(self.image_transform_args.rotate)?;
-    // Only clone when the pipeline will mutate the pixels. A plain encode with nothing staged
-    // borrows the cached decode read-only — no memory doubling (PR #218). When transforms/overlay
-    // ARE staged we clone so the shared cache stays pristine and reuse stays idempotent (#158, Task 4).
+    // A pending metadata task or reusable Transformer still needs the original.
+    // Release the cache lock before transforming or encoding.
+    let exclusive = Arc::get_mut(&mut self.image).is_some();
+    let mut cache = self.image.get(self.image_transform_args.rotate)?;
+    let meta = cache.as_ref().unwrap();
+    let orientation = meta.orientation;
+    let source = if exclusive {
+      cache.take().unwrap().image
+    } else {
+      Arc::clone(&meta.image)
+    };
+    drop(cache);
     let owned;
     let dynamic_image: &DynamicImage = if self.image_transform_args.is_noop() {
-      &meta.image
+      &source
     } else {
-      let mut img = meta.image.clone();
-      apply_transforms(&mut img, &self.image_transform_args, meta.orientation)?;
+      let mut img = Arc::unwrap_or_clone(source);
+      apply_transforms(&mut img, &self.image_transform_args, orientation)?;
       // Defer the composite flatten/restore to the end of the chain so intermediate alpha (e.g. a
       // `DestOut` hole) survives for later items (#138). Capture the pre-composite color type.
       let pre_composite_color = img.color();
@@ -862,7 +889,8 @@ impl Task for EncodeTask {
       let has_composite = items.iter().any(|item| !item.simple_overlay);
       for item in items.into_iter() {
         let top = ThreadsafeDynamicImage::new(item.buffer.clone());
-        let top_image_meta = top.get(true)?;
+        let top_cache = top.get(true)?;
+        let top_image_meta = top_cache.as_ref().unwrap();
         // Fix D: composite() rejects an overlay larger than the base in either dimension (sharp
         // parity). Legacy overlay() keeps its historical silent clipping.
         if !item.simple_overlay {
@@ -886,14 +914,14 @@ impl Task for EncodeTask {
         );
         if item.simple_overlay && !has_composite {
           // Legacy overlay(): byte-identical 8-bit source-over (clips oversized overlays).
-          overlay(&mut img, &top_image_meta.image, x, y);
+          overlay(&mut img, top_image_meta.image.as_ref(), x, y);
         } else {
           // Depth-aware at the base's native depth (8/16-bit or f32). An interleaved legacy overlay()
           // (Over, opacity 1, no tile) is promoted here too so 16/32-bit precision is preserved across
           // the chain. The RGBA working buffer is kept; flatten/restore happens once after the loop (#138).
           composite_step(
             &mut img,
-            &top_image_meta.image,
+            top_image_meta.image.as_ref(),
             x,
             y,
             item.blend,
@@ -1010,26 +1038,57 @@ impl Task for EncodeTask {
   }
 }
 
+// Only the JS thread submits tasks. Workers receive the Arc, never the RefCell.
+enum Source {
+  Reusable(Arc<ThreadsafeDynamicImage>),
+  Once(RefCell<Option<Arc<ThreadsafeDynamicImage>>>),
+}
+
 #[napi]
 pub struct Transformer {
-  pub(crate) dynamic_image: Arc<ThreadsafeDynamicImage>,
+  source: Source,
   image_transform_args: ImageTransformArgs,
 }
 
 fn transformer_from_rgba8(image: RgbaImage, format: DetectedFormat) -> Transformer {
-  let image_meta = Box::new(Some(ImageMetaData {
+  let image_meta = Mutex::new(Some(ImageMetaData {
     orientation: None,
-    image: DynamicImage::ImageRgba8(image),
+    image: Arc::new(DynamicImage::ImageRgba8(image)),
     exif: HashMap::new(),
     format,
     has_parsed_exif: true,
   }));
   Transformer {
-    dynamic_image: Arc::new(ThreadsafeDynamicImage {
+    source: Source::Reusable(Arc::new(ThreadsafeDynamicImage {
       raw: Arc::new(vec![0].into()),
-      image: Box::into_raw(image_meta),
-    }),
+      image: image_meta,
+    })),
     image_transform_args: Default::default(),
+  }
+}
+
+impl Transformer {
+  fn consumed() -> Error {
+    Error::new(Status::InvalidArg, "Transformer already consumed")
+  }
+
+  fn source(&self) -> Result<Arc<ThreadsafeDynamicImage>> {
+    match &self.source {
+      Source::Reusable(image) => Ok(Arc::clone(image)),
+      Source::Once(slot) => slot.borrow().clone().ok_or_else(Self::consumed),
+    }
+  }
+
+  fn encode_task(&self, options: EncodeOptions) -> Result<EncodeTask> {
+    let image = match &self.source {
+      Source::Reusable(image) => Arc::clone(image),
+      Source::Once(slot) => slot.take().ok_or_else(Self::consumed)?,
+    };
+    Ok(EncodeTask {
+      image,
+      options,
+      image_transform_args: self.image_transform_args.clone(),
+    })
   }
 }
 
@@ -1038,7 +1097,20 @@ impl Transformer {
   #[napi(constructor)]
   pub fn new(input: Uint8Array) -> Transformer {
     Self {
-      dynamic_image: Arc::new(ThreadsafeDynamicImage::new(Arc::new(input))),
+      source: Source::Reusable(Arc::new(ThreadsafeDynamicImage::new(Arc::new(input)))),
+      image_transform_args: ImageTransformArgs::default(),
+    }
+  }
+
+  #[napi]
+  /// Create a single-use pipeline with the same transforms as new Transformer(input).
+  /// Metadata reads are allowed until the first encode or raw pixel request.
+  /// That request consumes the pipeline even on failure or cancellation.
+  pub fn once(input: Uint8Array) -> Transformer {
+    Self {
+      source: Source::Once(RefCell::new(Some(Arc::new(ThreadsafeDynamicImage::new(
+        Arc::new(input),
+      ))))),
       image_transform_args: ImageTransformArgs::default(),
     }
   }
@@ -1162,24 +1234,24 @@ impl Transformer {
 
   #[napi]
   pub fn metadata(
-    &mut self,
+    &self,
     with_exif: Option<bool>,
     signal: Option<AbortSignal>,
-  ) -> AsyncTask<MetadataTask> {
-    AsyncTask::with_optional_signal(
+  ) -> Result<AsyncTask<MetadataTask>> {
+    Ok(AsyncTask::with_optional_signal(
       MetadataTask {
-        dynamic_image: self.dynamic_image.clone(),
+        dynamic_image: self.source()?,
         with_exif: with_exif.unwrap_or(false),
         image_transform_args: self.image_transform_args.clone(),
       },
       signal,
-    )
+    ))
   }
 
   #[napi]
-  pub fn metadata_sync(&mut self, env: Env, with_exif: Option<bool>) -> Result<Metadata> {
+  pub fn metadata_sync(&self, env: Env, with_exif: Option<bool>) -> Result<Metadata> {
     let mut task = MetadataTask {
-      dynamic_image: self.dynamic_image.clone(),
+      dynamic_image: self.source()?,
       with_exif: with_exif.unwrap_or(false),
       image_transform_args: self.image_transform_args.clone(),
     };
@@ -1427,15 +1499,11 @@ impl Transformer {
 
   #[napi]
   /// Return this image's pixels as a native endian byte slice.
-  pub fn raw_pixels(&self, signal: Option<AbortSignal>) -> AsyncTask<EncodeTask> {
-    AsyncTask::with_optional_signal(
-      EncodeTask {
-        image: self.dynamic_image.clone(),
-        options: EncodeOptions::RawPixels,
-        image_transform_args: self.image_transform_args.clone(),
-      },
+  pub fn raw_pixels(&self, signal: Option<AbortSignal>) -> Result<AsyncTask<EncodeTask>> {
+    Ok(AsyncTask::with_optional_signal(
+      self.encode_task(EncodeOptions::RawPixels)?,
       signal,
-    )
+    ))
   }
 
   #[napi]
@@ -1445,11 +1513,7 @@ impl Transformer {
     // other `*_sync` encoder (e.g. `webp_sync`/`png_sync`) and async
     // `raw_pixels` (#158, finding F2). `env` is injected by napi; the JS
     // `rawPixelsSync(): Buffer` signature is unchanged.
-    let mut encoder = EncodeTask {
-      image: self.dynamic_image.clone(),
-      options: EncodeOptions::RawPixels,
-      image_transform_args: self.image_transform_args.clone(),
-    };
+    let mut encoder = self.encode_task(EncodeOptions::RawPixels)?;
     let output = encoder.compute()?;
     encoder.resolve(env, output)
   }
@@ -1459,80 +1523,56 @@ impl Transformer {
   /// The value 0 corresponds to low quality and small output sizes, whereas 100 is the highest quality and largest output size.
   /// https://developers.google.com/speed/webp/docs/api#simple_encoding_api
   pub fn webp(
-    &mut self,
+    &self,
     quality_factor: Option<u32>,
     signal: Option<AbortSignal>,
-  ) -> AsyncTask<EncodeTask> {
-    AsyncTask::with_optional_signal(
-      EncodeTask {
-        image: self.dynamic_image.clone(),
-        options: EncodeOptions::Webp(quality_factor.unwrap_or(90)),
-        image_transform_args: self.image_transform_args.clone(),
-      },
+  ) -> Result<AsyncTask<EncodeTask>> {
+    Ok(AsyncTask::with_optional_signal(
+      self.encode_task(EncodeOptions::Webp(quality_factor.unwrap_or(90)))?,
       signal,
-    )
+    ))
   }
 
   #[napi]
   /// The quality factor `quality_factor` ranges from 0 to 100 and controls the loss and quality during compression.
   /// The value 0 corresponds to low quality and small output sizes, whereas 100 is the highest quality and largest output size.
   /// https://developers.google.com/speed/webp/docs/api#simple_encoding_api
-  pub fn webp_sync(&mut self, env: Env, quality_factor: Option<u32>) -> Result<Buffer> {
-    let mut encoder = EncodeTask {
-      image: self.dynamic_image.clone(),
-      options: EncodeOptions::Webp(quality_factor.unwrap_or(90)),
-      image_transform_args: self.image_transform_args.clone(),
-    };
+  pub fn webp_sync(&self, env: Env, quality_factor: Option<u32>) -> Result<Buffer> {
+    let mut encoder = self.encode_task(EncodeOptions::Webp(quality_factor.unwrap_or(90)))?;
     let output = encoder.compute()?;
     encoder.resolve(env, output)
   }
 
   #[napi]
-  pub fn webp_lossless(&mut self, signal: Option<AbortSignal>) -> AsyncTask<EncodeTask> {
-    AsyncTask::with_optional_signal(
-      EncodeTask {
-        image: self.dynamic_image.clone(),
-        options: EncodeOptions::WebpLossless,
-        image_transform_args: self.image_transform_args.clone(),
-      },
+  pub fn webp_lossless(&self, signal: Option<AbortSignal>) -> Result<AsyncTask<EncodeTask>> {
+    Ok(AsyncTask::with_optional_signal(
+      self.encode_task(EncodeOptions::WebpLossless)?,
       signal,
-    )
+    ))
   }
 
   #[napi]
-  pub fn webp_lossless_sync(&mut self, env: Env) -> Result<Buffer> {
-    let mut encoder = EncodeTask {
-      image: self.dynamic_image.clone(),
-      options: EncodeOptions::WebpLossless,
-      image_transform_args: self.image_transform_args.clone(),
-    };
+  pub fn webp_lossless_sync(&self, env: Env) -> Result<Buffer> {
+    let mut encoder = self.encode_task(EncodeOptions::WebpLossless)?;
     let output = encoder.compute()?;
     encoder.resolve(env, output)
   }
 
   #[napi]
   pub fn avif(
-    &mut self,
+    &self,
     options: Option<AvifConfig>,
     signal: Option<AbortSignal>,
-  ) -> AsyncTask<EncodeTask> {
-    AsyncTask::with_optional_signal(
-      EncodeTask {
-        image: self.dynamic_image.clone(),
-        options: EncodeOptions::Avif(options),
-        image_transform_args: self.image_transform_args.clone(),
-      },
+  ) -> Result<AsyncTask<EncodeTask>> {
+    Ok(AsyncTask::with_optional_signal(
+      self.encode_task(EncodeOptions::Avif(options))?,
       signal,
-    )
+    ))
   }
 
   #[napi]
-  pub fn avif_sync(&mut self, env: Env, options: Option<AvifConfig>) -> Result<Buffer> {
-    let mut encoder = EncodeTask {
-      image: self.dynamic_image.clone(),
-      options: EncodeOptions::Avif(options),
-      image_transform_args: self.image_transform_args.clone(),
-    };
+  pub fn avif_sync(&self, env: Env, options: Option<AvifConfig>) -> Result<Buffer> {
+    let mut encoder = self.encode_task(EncodeOptions::Avif(options))?;
     let output = encoder.compute()?;
     encoder.resolve(env, output)
   }
@@ -1543,18 +1583,14 @@ impl Transformer {
   /// other platforms, and on Windows hosts lacking the OS HEVC/HEIF Store extension. See `HeicConfig`
   /// for the per-platform quality, bit-depth, and alpha behavior.
   pub fn heic(
-    &mut self,
+    &self,
     options: Option<HeicConfig>,
     signal: Option<AbortSignal>,
-  ) -> AsyncTask<EncodeTask> {
-    AsyncTask::with_optional_signal(
-      EncodeTask {
-        image: self.dynamic_image.clone(),
-        options: EncodeOptions::Heic(options),
-        image_transform_args: self.image_transform_args.clone(),
-      },
+  ) -> Result<AsyncTask<EncodeTask>> {
+    Ok(AsyncTask::with_optional_signal(
+      self.encode_task(EncodeOptions::Heic(options))?,
       signal,
-    )
+    ))
   }
 
   #[napi]
@@ -1562,39 +1598,27 @@ impl Transformer {
   /// Component (WIC) on Windows. Ships no HEVC codec (the OS holds the patent license). Rejects on
   /// other platforms, and on Windows hosts lacking the OS HEVC/HEIF Store extension. See `HeicConfig`
   /// for the per-platform quality, bit-depth, and alpha behavior.
-  pub fn heic_sync(&mut self, env: Env, options: Option<HeicConfig>) -> Result<Buffer> {
-    let mut encoder = EncodeTask {
-      image: self.dynamic_image.clone(),
-      options: EncodeOptions::Heic(options),
-      image_transform_args: self.image_transform_args.clone(),
-    };
+  pub fn heic_sync(&self, env: Env, options: Option<HeicConfig>) -> Result<Buffer> {
+    let mut encoder = self.encode_task(EncodeOptions::Heic(options))?;
     let output = encoder.compute()?;
     encoder.resolve(env, output)
   }
 
   #[napi]
   pub fn png(
-    &mut self,
+    &self,
     options: Option<PngEncodeOptions>,
     signal: Option<AbortSignal>,
-  ) -> AsyncTask<EncodeTask> {
-    AsyncTask::with_optional_signal(
-      EncodeTask {
-        image: self.dynamic_image.clone(),
-        options: EncodeOptions::Png(options.unwrap_or_default()),
-        image_transform_args: self.image_transform_args.clone(),
-      },
+  ) -> Result<AsyncTask<EncodeTask>> {
+    Ok(AsyncTask::with_optional_signal(
+      self.encode_task(EncodeOptions::Png(options.unwrap_or_default()))?,
       signal,
-    )
+    ))
   }
 
   #[napi]
-  pub fn png_sync(&mut self, env: Env, options: Option<PngEncodeOptions>) -> Result<Buffer> {
-    let mut encoder = EncodeTask {
-      image: self.dynamic_image.clone(),
-      options: EncodeOptions::Png(options.unwrap_or_default()),
-      image_transform_args: self.image_transform_args.clone(),
-    };
+  pub fn png_sync(&self, env: Env, options: Option<PngEncodeOptions>) -> Result<Buffer> {
+    let mut encoder = self.encode_task(EncodeOptions::Png(options.unwrap_or_default()))?;
     let output = encoder.compute()?;
     encoder.resolve(env, output)
   }
@@ -1602,166 +1626,110 @@ impl Transformer {
   #[napi]
   /// default `quality` is 90
   pub fn jpeg(
-    &mut self,
+    &self,
     quality: Option<u32>,
     signal: Option<AbortSignal>,
-  ) -> AsyncTask<EncodeTask> {
-    AsyncTask::with_optional_signal(
-      EncodeTask {
-        image: self.dynamic_image.clone(),
-        options: EncodeOptions::Jpeg(quality.unwrap_or(90)),
-        image_transform_args: self.image_transform_args.clone(),
-      },
+  ) -> Result<AsyncTask<EncodeTask>> {
+    Ok(AsyncTask::with_optional_signal(
+      self.encode_task(EncodeOptions::Jpeg(quality.unwrap_or(90)))?,
       signal,
-    )
+    ))
   }
 
   #[napi]
   /// default `quality` is 90
-  pub fn jpeg_sync(&mut self, env: Env, quality: Option<u32>) -> Result<Buffer> {
-    let mut encoder = EncodeTask {
-      image: self.dynamic_image.clone(),
-      options: EncodeOptions::Jpeg(quality.unwrap_or(90)),
-      image_transform_args: self.image_transform_args.clone(),
-    };
+  pub fn jpeg_sync(&self, env: Env, quality: Option<u32>) -> Result<Buffer> {
+    let mut encoder = self.encode_task(EncodeOptions::Jpeg(quality.unwrap_or(90)))?;
     let output = encoder.compute()?;
     encoder.resolve(env, output)
   }
 
   #[napi]
-  pub fn bmp(&mut self, signal: Option<AbortSignal>) -> AsyncTask<EncodeTask> {
-    AsyncTask::with_optional_signal(
-      EncodeTask {
-        image: self.dynamic_image.clone(),
-        options: EncodeOptions::Bmp,
-        image_transform_args: self.image_transform_args.clone(),
-      },
+  pub fn bmp(&self, signal: Option<AbortSignal>) -> Result<AsyncTask<EncodeTask>> {
+    Ok(AsyncTask::with_optional_signal(
+      self.encode_task(EncodeOptions::Bmp)?,
       signal,
-    )
+    ))
   }
 
   #[napi]
-  pub fn bmp_sync(&mut self, env: Env) -> Result<Buffer> {
-    let mut encoder = EncodeTask {
-      image: self.dynamic_image.clone(),
-      options: EncodeOptions::Bmp,
-      image_transform_args: self.image_transform_args.clone(),
-    };
+  pub fn bmp_sync(&self, env: Env) -> Result<Buffer> {
+    let mut encoder = self.encode_task(EncodeOptions::Bmp)?;
     let output = encoder.compute()?;
     encoder.resolve(env, output)
   }
 
   #[napi]
-  pub fn ico(&mut self, signal: Option<AbortSignal>) -> AsyncTask<EncodeTask> {
-    AsyncTask::with_optional_signal(
-      EncodeTask {
-        image: self.dynamic_image.clone(),
-        options: EncodeOptions::Ico,
-        image_transform_args: self.image_transform_args.clone(),
-      },
+  pub fn ico(&self, signal: Option<AbortSignal>) -> Result<AsyncTask<EncodeTask>> {
+    Ok(AsyncTask::with_optional_signal(
+      self.encode_task(EncodeOptions::Ico)?,
       signal,
-    )
+    ))
   }
 
   #[napi]
-  pub fn ico_sync(&mut self, env: Env) -> Result<Buffer> {
-    let mut encoder = EncodeTask {
-      image: self.dynamic_image.clone(),
-      options: EncodeOptions::Ico,
-      image_transform_args: self.image_transform_args.clone(),
-    };
+  pub fn ico_sync(&self, env: Env) -> Result<Buffer> {
+    let mut encoder = self.encode_task(EncodeOptions::Ico)?;
     let output = encoder.compute()?;
     encoder.resolve(env, output)
   }
 
   #[napi]
-  pub fn tiff(&mut self, signal: Option<AbortSignal>) -> AsyncTask<EncodeTask> {
-    AsyncTask::with_optional_signal(
-      EncodeTask {
-        image: self.dynamic_image.clone(),
-        options: EncodeOptions::Tiff,
-        image_transform_args: self.image_transform_args.clone(),
-      },
+  pub fn tiff(&self, signal: Option<AbortSignal>) -> Result<AsyncTask<EncodeTask>> {
+    Ok(AsyncTask::with_optional_signal(
+      self.encode_task(EncodeOptions::Tiff)?,
       signal,
-    )
+    ))
   }
 
   #[napi]
-  pub fn tiff_sync<'scope>(&'scope mut self, env: &'scope Env) -> Result<BufferSlice<'scope>> {
-    let mut encoder = EncodeTask {
-      image: self.dynamic_image.clone(),
-      options: EncodeOptions::Tiff,
-      image_transform_args: self.image_transform_args.clone(),
-    };
+  pub fn tiff_sync<'scope>(&'scope self, env: &'scope Env) -> Result<BufferSlice<'scope>> {
+    let mut encoder = self.encode_task(EncodeOptions::Tiff)?;
     let output = encoder.compute()?;
     output.into_buffer_slice(env)
   }
 
   #[napi]
-  pub fn pnm(&mut self, signal: Option<AbortSignal>) -> AsyncTask<EncodeTask> {
-    AsyncTask::with_optional_signal(
-      EncodeTask {
-        image: self.dynamic_image.clone(),
-        options: EncodeOptions::Pnm,
-        image_transform_args: self.image_transform_args.clone(),
-      },
+  pub fn pnm(&self, signal: Option<AbortSignal>) -> Result<AsyncTask<EncodeTask>> {
+    Ok(AsyncTask::with_optional_signal(
+      self.encode_task(EncodeOptions::Pnm)?,
       signal,
-    )
+    ))
   }
 
   #[napi]
-  pub fn pnm_sync<'scope>(&'scope mut self, env: &'scope Env) -> Result<BufferSlice<'scope>> {
-    let mut encoder = EncodeTask {
-      image: self.dynamic_image.clone(),
-      options: EncodeOptions::Pnm,
-      image_transform_args: self.image_transform_args.clone(),
-    };
+  pub fn pnm_sync<'scope>(&'scope self, env: &'scope Env) -> Result<BufferSlice<'scope>> {
+    let mut encoder = self.encode_task(EncodeOptions::Pnm)?;
     let output = encoder.compute()?;
     output.into_buffer_slice(env)
   }
 
   #[napi]
-  pub fn tga(&mut self, signal: Option<AbortSignal>) -> AsyncTask<EncodeTask> {
-    AsyncTask::with_optional_signal(
-      EncodeTask {
-        image: self.dynamic_image.clone(),
-        options: EncodeOptions::Tga,
-        image_transform_args: self.image_transform_args.clone(),
-      },
+  pub fn tga(&self, signal: Option<AbortSignal>) -> Result<AsyncTask<EncodeTask>> {
+    Ok(AsyncTask::with_optional_signal(
+      self.encode_task(EncodeOptions::Tga)?,
       signal,
-    )
+    ))
   }
 
   #[napi]
-  pub fn tga_sync<'scope>(&'scope mut self, env: &'scope Env) -> Result<BufferSlice<'scope>> {
-    let mut encoder = EncodeTask {
-      image: self.dynamic_image.clone(),
-      options: EncodeOptions::Tga,
-      image_transform_args: self.image_transform_args.clone(),
-    };
+  pub fn tga_sync<'scope>(&'scope self, env: &'scope Env) -> Result<BufferSlice<'scope>> {
+    let mut encoder = self.encode_task(EncodeOptions::Tga)?;
     let output = encoder.compute()?;
     output.into_buffer_slice(env)
   }
 
   #[napi]
-  pub fn farbfeld(&mut self, signal: Option<AbortSignal>) -> AsyncTask<EncodeTask> {
-    AsyncTask::with_optional_signal(
-      EncodeTask {
-        image: self.dynamic_image.clone(),
-        options: EncodeOptions::Farbfeld,
-        image_transform_args: self.image_transform_args.clone(),
-      },
+  pub fn farbfeld(&self, signal: Option<AbortSignal>) -> Result<AsyncTask<EncodeTask>> {
+    Ok(AsyncTask::with_optional_signal(
+      self.encode_task(EncodeOptions::Farbfeld)?,
       signal,
-    )
+    ))
   }
 
   #[napi]
-  pub fn farbfeld_sync<'scope>(&'scope mut self, env: &'scope Env) -> Result<BufferSlice<'scope>> {
-    let mut encoder = EncodeTask {
-      image: self.dynamic_image.clone(),
-      options: EncodeOptions::Farbfeld,
-      image_transform_args: self.image_transform_args.clone(),
-    };
+  pub fn farbfeld_sync<'scope>(&'scope self, env: &'scope Env) -> Result<BufferSlice<'scope>> {
+    let mut encoder = self.encode_task(EncodeOptions::Farbfeld)?;
     let output = encoder.compute()?;
     output.into_buffer_slice(env)
   }
@@ -2616,6 +2584,16 @@ fn parse_exif(
 mod tests {
   use super::DetectedFormat;
   use image::ImageFormat;
+
+  #[test]
+  fn browser_cache_contention_is_recoverable() {
+    let cache = std::sync::Mutex::new(None);
+    let pending = cache.lock().unwrap();
+    let err = super::try_lock_image_cache(&cache).err().unwrap();
+    assert!(err.reason.contains("Image cache is busy"));
+    drop(pending);
+    assert!(super::try_lock_image_cache(&cache).is_ok());
+  }
 
   #[test]
   fn standard_as_str_matches_lowercase_debug() {
