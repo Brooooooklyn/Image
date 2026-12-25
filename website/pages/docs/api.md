@@ -31,11 +31,22 @@ Decode an image, optionally transform it, then encode to any supported format.
 ```ts
 new Transformer(input: Uint8Array)
 
+// Single-use pipeline: lower peak memory when you need exactly one output, see below
+Transformer.once(input: Uint8Array): Transformer
+
 // CSS3 colors are accepted for the SVG background, e.g. 'rgba(255,255,255,.8)'
 Transformer.fromSvg(input: string | Uint8Array, background?: string | null): Transformer
 
 Transformer.fromRgbaPixels(input: Uint8Array | Uint8ClampedArray, width: number, height: number): Transformer
 ```
+
+`new Transformer(input)` keeps the decoded pixels, so it can produce several outputs from one decode, also in parallel. `Transformer.once(input)` hands them to its first output instead, which saves one full-size copy when transforms are applied:
+
+```ts
+const preview = await Transformer.once(input).rotate().fastResize({ width: 512 }).webp(80)
+```
+
+It supports the same transforms, metadata and encoders. The first encode or `rawPixels()` call consumes the pipeline, even if it fails or is aborted. Any later metadata or output call throws `Transformer already consumed`; create a new pipeline to retry.
 
 ### Metadata
 
@@ -58,6 +69,8 @@ metadataSync(withExif?: boolean | null): Metadata
 ### Encoders
 
 All encoders return a `Promise<Buffer>` (async) or `Buffer` (sync). The async variants run on a background thread pool.
+
+A browser page's main thread is not allowed to wait. While another call on the same `Transformer` is still decoding, a `*Sync` call there throws `Image cache is busy`. Await the pending call first, or use the async methods.
 
 ```ts
 webp(qualityFactor?: number | null): Promise<Buffer>   // 0–100; lower = smaller
@@ -90,7 +103,7 @@ The declared `farbfeld()` / `farbfeldSync()` methods reject in the published bui
 
 ### Transforms
 
-Transforms configure the pipeline and return `this`. Work is applied when reading pixels, metadata or encoded output. The pipeline has a defined transform order; chaining is not a general-purpose sequence of arbitrary operations. Use a fresh `Transformer` for independent outputs.
+Transforms configure the pipeline and return `this`. Work is applied when reading pixels or encoded output. `metadata()` reports the resulting size and color type without running it. The pipeline has a defined transform order; chaining is not a general-purpose sequence of arbitrary operations. Use a fresh `Transformer` for independent outputs.
 
 | Method                                                     | Effect                                                                                        |
 | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------- |

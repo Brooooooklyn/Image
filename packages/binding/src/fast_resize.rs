@@ -124,7 +124,8 @@ pub fn fast_resize(img: DynamicImage, options: FastResizeOptions) -> Result<Imag
   let alpha = fr::MulDiv::default();
   if !may_direct_copy {
     resize_options = resize_options.use_alpha(false);
-    // RGB conversion fills alpha with 255. Only the input multiply is an identity.
+    // RGB conversion fills alpha with 255. Only the input multiply is an identity: fixed-point
+    // convolution can still produce alpha < 255, so opaque sources need the divide below.
     if has_alpha {
       alpha
         .multiply_alpha_inplace(&mut src_image)
@@ -150,7 +151,7 @@ mod tests {
   use image::{Rgba, RgbaImage};
 
   #[test]
-  fn fast_resize_preserves_alpha_rounding() {
+  fn fast_resize_matches_resizer_alpha_handling() {
     for (src_width, src_height, width, height, fit) in [
       (17, 13, 7, Some(5), ResizeFit::Fill),
       (17, 13, 23, Some(19), ResizeFit::Fill),
@@ -163,6 +164,7 @@ mod tests {
       (17, 13, 7, Some(5), ResizeFit::Cover),
       (17, 13, 7, Some(4), ResizeFit::Inside),
       (30, 22, 15, Some(22), ResizeFit::Cover),
+      (22, 30, 22, Some(15), ResizeFit::Cover),
       (17, 13, 0, Some(5), ResizeFit::Fill),
       (17, 13, 7, Some(0), ResizeFit::Cover),
       (100, 1, 5, None, ResizeFit::Fill),
@@ -264,8 +266,10 @@ mod tests {
 
   #[test]
   fn fast_resize_ignores_transparent_rgb_during_convolution() {
+    // Blue is below 255 on purpose: a second divide by alpha would brighten it,
+    // while a saturated value would clip and hide that.
     let image = DynamicImage::ImageRgba8(
-      RgbaImage::from_raw(2, 1, vec![255, 0, 0, 0, 0, 0, 255, 255]).unwrap(),
+      RgbaImage::from_raw(2, 1, vec![255, 0, 0, 0, 0, 0, 100, 255]).unwrap(),
     );
     let result = fast_resize(
       image,
@@ -277,7 +281,7 @@ mod tests {
       },
     )
     .unwrap();
-    assert_eq!(result.buffer(), &[0, 0, 255, 128]);
+    assert_eq!(result.buffer(), &[0, 0, 100, 128]);
   }
 
   #[test]
