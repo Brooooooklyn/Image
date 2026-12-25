@@ -244,7 +244,7 @@ test('metadata() reflects grayscale colorType (#158)', async (t) => {
   t.not(meta.colorType, JsColorType.Rgb8)
 })
 
-test('resizeOnce matches a reusable pipeline for translucent pixels and EXIF orientation', async (t) => {
+test('once matches a reusable pipeline for translucent pixels and EXIF orientation', async (t) => {
   const pixels = Buffer.from(Array.from({ length: 17 * 13 * 4 }, (_, i) => (i * 71) ^ (i >> 3)))
   const png = await Transformer.fromRgbaPixels(pixels, 17, 13).png()
   const options = { width: 9, height: 7, fit: ResizeFit.Inside }
@@ -253,16 +253,79 @@ test('resizeOnce matches a reusable pipeline for translucent pixels and EXIF ori
     const reusable = new Transformer(input).rotate().fastResize(options)
     for (const format of ['png', 'webp']) {
       const expected = await reusable[format]()
-      t.deepEqual(await Transformer.resizeOnce(input, options, format), expected)
+      t.deepEqual(await Transformer.once(input).rotate().fastResize(options)[format](), expected)
       t.deepEqual(await reusable[format](), expected)
     }
     t.deepEqual(input, original)
   }
 })
 
-test('resizeOnce rejects unsupported output formats and invalid input', async (t) => {
-  t.throws(() => Transformer.resizeOnce(PNG, { width: 8 }, 'unknown'), { code: 'InvalidArg' })
-  await t.throwsAsync(Transformer.resizeOnce(Buffer.from('invalid'), { width: 8 }, 'png'))
+const consumed = { code: 'InvalidArg', message: 'Transformer already consumed' }
+
+test('once supports explicit rotation, encoder options and metadata before encoding', async (t) => {
+  const once = Transformer.once(WITH_EXIF_JPG)
+  const reusable = new Transformer(WITH_EXIF_JPG)
+  t.deepEqual(once.metadataSync(), reusable.metadataSync())
+  t.deepEqual(await once.metadata(true), await reusable.metadata(true))
+  t.deepEqual(await once.webp(63), await reusable.webp(63))
+  t.deepEqual(Transformer.once(JPEG).jpegSync(78), new Transformer(JPEG).jpegSync(78))
+})
+
+test('once consumes on submission while pending metadata still sees the original', async (t) => {
+  const once = Transformer.once(WITH_EXIF_JPG).rotate().fastResize({ width: 16 })
+  const pending = once.metadata(true)
+  const output = once.png()
+  t.throws(() => once.rawPixels(), consumed)
+  t.throws(() => once.metadataSync(), consumed)
+  const reusable = new Transformer(WITH_EXIF_JPG).rotate().fastResize({ width: 16 })
+  t.deepEqual(await pending, reusable.metadataSync(true))
+  t.deepEqual(await output, reusable.pngSync())
+  t.throws(() => once.metadata(), consumed)
+})
+
+test('raw output consumes once across sync and async encoders', async (t) => {
+  const once = Transformer.once(PNG)
+  t.deepEqual(once.rawPixelsSync(), new Transformer(PNG).rawPixelsSync())
+  for (const method of [
+    'rawPixels',
+    'webp',
+    'webpLossless',
+    'avif',
+    'heic',
+    'png',
+    'jpeg',
+    'bmp',
+    'ico',
+    'tiff',
+    'pnm',
+    'tga',
+    'farbfeld',
+  ]) {
+    t.throws(() => once[method](), consumed)
+    t.throws(() => once[method + 'Sync'](), consumed)
+  }
+  const asyncOnce = Transformer.once(PNG)
+  t.deepEqual(await asyncOnce.rawPixels(), new Transformer(PNG).rawPixelsSync())
+  t.throws(() => asyncOnce.pngSync(), consumed)
+})
+
+test('once stays consumed after decode failure or pre-abort', async (t) => {
+  const invalid = Transformer.once(Buffer.from('invalid'))
+  await t.throwsAsync(invalid.png())
+  t.throws(() => invalid.png(), consumed)
+  const once = Transformer.once(PNG)
+  const controller = new AbortController()
+  controller.abort()
+  await t.throwsAsync(once.png(undefined, controller.signal), { name: 'AbortError', code: 'Cancelled' })
+  t.throws(() => once.pngSync(), consumed)
+})
+
+test('a reusable pipeline can encode while another task reads metadata', async (t) => {
+  const image = new Transformer(WITH_EXIF_JPG).rotate().fastResize({ width: 27 })
+  const [meta, png, raw] = await Promise.all([image.metadata(true), image.png(), image.rawPixels()])
+  t.deepEqual(meta, image.metadataSync(true))
+  t.deepEqual(png, image.pngSync())
+  t.deepEqual(raw, image.rawPixelsSync())
 })
 
 test('metadata() reflects fastResize dims + Rgba8 colorType (#158)', async (t) => {
