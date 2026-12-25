@@ -671,11 +671,18 @@ impl ImageTransformArgs {
     ) {
       std::mem::swap(&mut width, &mut height);
     }
+    let mut resize = |w, h, fit| {
+      let h = resize_height(width, height, w, h);
+      (width, height) = match fit {
+        Some(ResizeFit::Inside) => crate::utils::resize_dimensions(width, height, w, h, false),
+        _ => (w, h),
+      };
+    };
     if let Some(opts) = self.resize {
-      (width, height) = output_size(width, height, opts.width, opts.height, opts.fit);
+      resize(opts.width, opts.height, opts.fit);
     }
     if let Some(opts) = self.fast_resize {
-      (width, height) = output_size(width, height, opts.width, opts.height, opts.fit);
+      resize(opts.width, opts.height, opts.fit);
       color = ColorType::Rgba8;
     }
     if self.grayscale || self.opacity.is_some() {
@@ -716,22 +723,6 @@ impl ImageTransformArgs {
 fn resize_height(width: u32, height: u32, target_width: u32, target_height: Option<u32>) -> u32 {
   // Keep the same f32 truncation as resize and fast_resize.
   target_height.unwrap_or((target_width as f32 / width as f32 * height as f32) as u32)
-}
-
-fn output_size(
-  width: u32,
-  height: u32,
-  target_width: u32,
-  target_height: Option<u32>,
-  fit: Option<ResizeFit>,
-) -> (u32, u32) {
-  let target_height = resize_height(width, height, target_width, target_height);
-  match fit.unwrap_or_default() {
-    ResizeFit::Inside => {
-      crate::utils::resize_dimensions(width, height, target_width, target_height, false)
-    }
-    ResizeFit::Cover | ResizeFit::Fill => (target_width, target_height),
-  }
 }
 
 /// Apply the staged transforms before compositing overlays.
