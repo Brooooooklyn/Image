@@ -1,10 +1,11 @@
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { deflateSync } from 'node:zlib'
 
 import test from 'ava'
 
-import { losslessCompressPng, pngQuantize, compressJpeg, Transformer } from '../index.js'
+import { losslessCompressPng, losslessCompressPngSync, pngQuantize, compressJpeg, Transformer } from '../index.js'
 
 const ROOT_DIR = join(fileURLToPath(import.meta.url), '..', '..', '..', '..')
 
@@ -39,6 +40,33 @@ function pngDimensions(buf) {
     }
   }
   return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) }
+}
+
+// A PNG file from chunks of 32-bit numbers followed by bytes.
+function pngFile(...chunks) {
+  const parts = [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])]
+  for (const [name, numbers = [], bytes = []] of chunks) {
+    const content = Buffer.concat([Buffer.from(name), ...numbers.map(uint32), Buffer.from(bytes)])
+    parts.push(uint32(content.length - 4), content, uint32(crc32(content)))
+  }
+  return Buffer.concat(parts)
+}
+
+function uint32(number) {
+  const buffer = Buffer.alloc(4)
+  buffer.writeUInt32BE(number)
+  return buffer
+}
+
+function crc32(bytes) {
+  let crc = 0xffffffff
+  for (const byte of bytes) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit++) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)
+    }
+  }
+  return ~crc >>> 0
 }
 
 test('should be able to lossless optimize png image', async (t) => {
@@ -245,3 +273,32 @@ test('should be able to encode avif from jpeg', (t) => {
     }).length < JPEG.length,
   )
 })
+
+// Both files used to abort the process, because the size in a header was allocated without a limit.
+const HUGE_HEADERS = {
+  image: [pngFile(['IHDR', [0x7fffffff, 1000], [8, 6, 0, 0, 0]], ['IDAT', [0]], ['IEND']), /too much memory/],
+  'animation frame': [
+    pngFile(
+      ['IHDR', [1, 1], [8, 6, 0, 0, 0]],
+      ['acTL', [1, 0]],
+      ['IDAT', [], deflateSync(new Uint8Array(5))],
+      ['fcTL', [0, 2_000_000_000, 1000, 0, 0], [0, 1, 0, 1, 0, 0]],
+      ['fdAT', [1], deflateSync(new Uint8Array(5))],
+      ['IEND'],
+    ),
+    /animation frame is larger/,
+  ],
+}
+
+for (const [name, [png, message]] of Object.entries(HUGE_HEADERS)) {
+  test(`losslessCompressPng() rejects a huge ${name} instead of aborting`, async (t) => {
+    if (process.env.NAPI_RS_FORCE_WASI) {
+      t.pass()
+      return
+    }
+    // Animation frames are only optimized with `force`, because the image itself cannot shrink.
+    const options = { force: true, strip: false }
+    t.throws(() => losslessCompressPngSync(png, options), { message })
+    await t.throwsAsync(() => losslessCompressPng(png, options), { message })
+  })
+}

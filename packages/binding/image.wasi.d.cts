@@ -5,15 +5,26 @@
 export declare const __napiBindingTarget: 'wasm32-wasi'
 
 export declare class Transformer {
+  /**
+   * The pixels are decoded when they are needed, straight from the memory of `input`. Do not
+   * change, transfer or resize its buffer while the `Transformer` is in use, or the process may
+   * crash. Pass a copy instead: `new Uint8Array(input)`.
+   */
   constructor(input: Uint8Array)
   /**
    * Create a single-use pipeline with the same transforms as new Transformer(input).
    * Metadata reads are allowed until the first encode or raw pixel request.
    * That request consumes the pipeline even on failure or cancellation.
+   * Do not change, transfer or resize the buffer of `input` before that request is done.
    */
   static once(input: Uint8Array): Transformer
-  /** Support CSS3 color, e.g. rgba(255, 255, 255, .8) */
+  /**
+   * Support CSS3 color, e.g. rgba(255, 255, 255, .8)
+   * Throws if rendering the SVG would take more than 4 GiB of memory (1 GiB on 32-bit systems and
+   * WASM). This is no protection against malicious files.
+   */
   static fromSvg(input: string | Uint8Array, background?: string | undefined | null): Transformer
+  /** `input` must contain exactly `width * height * 4` bytes. */
   static fromRgbaPixels(input: Uint8Array | Uint8ClampedArray, width: number, height: number): Transformer
   metadata(withExif?: boolean | undefined | null, signal?: AbortSignal | undefined | null): Promise<Metadata>
   metadataSync(withExif?: boolean | undefined | null): Metadata
@@ -381,6 +392,10 @@ export declare enum FastResizeFilter {
 
 export interface FastResizeOptions {
   width: number
+  /**
+   * Follows the aspect ratio by default. This is an error if the result would be larger than both
+   * the source and 2^28 pixels (16384x16384).
+   */
   height?: number
   filter?: FastResizeFilter
   fit?: ResizeFit
@@ -725,6 +740,10 @@ export declare enum ResizeFit {
 
 export interface ResizeOptions {
   width: number
+  /**
+   * Follows the aspect ratio by default. This is an error if the result would be larger than both
+   * the source and 2^28 pixels (16384x16384).
+   */
   height?: number
   filter?: ResizeFilterType
   fit?: ResizeFit

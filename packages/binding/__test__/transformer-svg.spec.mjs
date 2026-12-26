@@ -1,3 +1,5 @@
+import { gzipSync } from 'node:zlib'
+
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -225,4 +227,55 @@ test('SVG metadata() reflects pending resize (#158)', (t) => {
   t.true(meta.height > 0)
   t.is(meta.width, expected.width)
   t.is(meta.height, expected.height)
+})
+
+const svg = (content, size = 100) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}">${content}</svg>`
+const embed = (file, size = 100) =>
+  `<image width="${size}" height="${size}" href="data:image/svg+xml;base64,${Buffer.from(file).toString('base64')}"/>`
+const hasContent = (file) =>
+  Transformer.fromSvg(file)
+    .rawPixelsSync()
+    .some((byte) => byte !== 0)
+
+test('fromSvg() rejects a pattern in the wrong units instead of crashing', (t) => {
+  // Without `patternUnits`, this is 4000 times as large as the shape.
+  const pattern = `<pattern id="p" width="4000" height="4000"><rect width="1e6" height="1e6"/></pattern>`
+  const file = svg(`${pattern}<rect width="100" height="100" fill="url(#p)"/>`)
+  t.throws(() => Transformer.fromSvg(file), { message: /too much memory/ })
+})
+
+test('fromSvg() renders a pattern that is much larger than its content', (t) => {
+  const pattern = `<pattern id="p" width="6" height="6"><rect width="9" height="9"/></pattern>`
+  t.true(hasContent(svg(`${pattern}<rect width="100" height="100" fill="url(#p)"/>`)))
+})
+
+test('fromSvg() rejects nested transparent groups instead of crashing', (t) => {
+  const groups = `${'<g opacity=".9">'.repeat(300)}<rect width="2000" height="2000"/>${'</g>'.repeat(300)}`
+  t.throws(() => Transformer.fromSvg(svg(groups, 2000)), { message: /too much memory/ })
+  t.throws(() => Transformer.fromSvg(svg(embed(svg(groups, 2000), 2000), 2000)), { message: /too much memory/ })
+})
+
+test('fromSvg() limits the size of compressed files', (t) => {
+  const svgz = (length) => gzipSync(svg(`<rect width="100" height="100"/>${' '.repeat(length)}`))
+  const [small, large] = [svgz(1000), svgz(130 * 1024 * 1024)]
+  t.true(hasContent(small))
+  t.true(hasContent(svg(embed(small))))
+  t.throws(() => Transformer.fromSvg(large), { message: /too large/ })
+  t.throws(() => Transformer.fromSvg(svg(embed(large))), { message: /too large/ })
+})
+
+// WASM has to use the small stack of the JS engine, and cannot recover from a panic.
+const nativeTest = process.env.NAPI_RS_FORCE_WASI ? test.skip : test
+
+nativeTest('fromSvg() renders deep nesting instead of crashing', (t) => {
+  const text = `<text y="50">${'<tspan>'.repeat(10_000)}a${'</tspan>'.repeat(10_000)}</text>`
+  t.notThrows(() => Transformer.fromSvg(svg(text)))
+  t.notThrows(() => Transformer.fromSvg(svg(embed(svg(text)))))
+  const masks = Array.from({ length: 50_000 }, (_, i) => `<mask id="m${i}" mask="url(#m${i + 1})"/>`)
+  t.notThrows(() => Transformer.fromSvg(svg(`${masks.join('')}<rect width="9" height="9" mask="url(#m0)"/>`)))
+})
+
+nativeTest('fromSvg() throws if the renderer panics', (t) => {
+  t.throws(() => Transformer.fromSvg(svg('<circle r="1e9"/>')), { message: /panicked/ })
 })

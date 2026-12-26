@@ -48,6 +48,14 @@ const preview = await Transformer.once(input).rotate().fastResize({ width: 512 }
 
 It supports the same transforms, metadata and encoders. The first encode or `rawPixels()` call consumes the pipeline, even if it fails or is aborted. Any later metadata or output call throws `Transformer already consumed`; create a new pipeline to retry.
 
+> **Keep input buffers unchanged while they are in use.** To avoid a copy, `Transformer`, `overlay()`, `composite()` and the async [optimizers](#standalone-optimizers) read directly from the memory of the `Uint8Array` you pass. Do not write to it, transfer its `ArrayBuffer` (with the transfer list of `postMessage()` or `structuredClone()`, or `ArrayBuffer.prototype.transfer()`) or resize it before the last output is done. The process can crash if you do. Pass a copy (`new Uint8Array(input)`) if you need the buffer for something else. `Buffer.prototype.slice()` does not copy.
+
+`fromRgbaPixels()` needs exactly `width * height * 4` bytes and throws for any other length.
+
+`fromSvg()` renders right away. It throws if that would take more than 4 GiB of memory (1 GiB on 32-bit systems and WASM), or if a compressed file expands to more than 128 MiB and 20 times its own size.
+
+> **`fromSvg()` is no sandbox.** A small malicious file can still use up memory and processor time, and `<image href="...">` reads image files from the local disk. Render untrusted SVGs in a separate process with a time and memory limit.
+
 ### Metadata
 
 ```ts
@@ -149,6 +157,8 @@ compressJpeg(input: Uint8Array, options?: JpegCompressOptions | null): Promise<B
 compressJpegSync(input: Uint8Array, options?: JpegCompressOptions | null): Buffer
 ```
 
+`losslessCompressPng()` rejects images that take more than 1 GiB uncompressed (512 MiB on 32-bit systems and WASM), like 16384×16385 RGBA pixels, unless the file has at least 1% of that size. Unless `bitDepthReduction` is `false`, 1-, 2- and 4-bit images count as 8-bit.
+
 ## Option types
 
 ### `AvifConfig`
@@ -226,7 +236,7 @@ interface FastResizeOptions {
 }
 ```
 
-Leave out `height` to keep the source aspect ratio at the given `width`.
+Leave out `height` to keep the source aspect ratio at the given `width`. This throws if the result would be larger than both the source and 2<sup>28</sup> pixels (16384×16384), so a 1×16000 image cannot turn into 1024×16384000 by accident. Pass a `height` to allow such a size. `fastResize()` also throws if a side of the source is longer than 2<sup>26</sup> pixels (2<sup>24</sup> on 32-bit systems and WASM), unless `fit` is `Cover`.
 
 ## Enums
 

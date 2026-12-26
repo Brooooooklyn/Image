@@ -421,7 +421,45 @@ for (const method of ['resize', 'fastResize']) {
       t.is((await image.rawPixels()).length, 3 * 2 * 4)
     }
   })
+
+  test(`${method}() without a height rejects a huge result instead of aborting`, async (t) => {
+    const strip = Transformer.fromRgbaPixels(new Uint8Array(16000 * 4), 1, 16000)
+    for (const fit of [ResizeFit.Cover, ResizeFit.Fill, ResizeFit.Inside]) {
+      strip[method]({ width: 1024, fit })
+      await t.throwsAsync(strip.rawPixels(), { message: /16384000 pixels high/ })
+      t.throws(() => strip.metadataSync(), { message: /Pass a height/ })
+    }
+  })
+
+  // The intermediate image was thousands of times larger than the source and the result.
+  test(`${method}() handles very long and thin images`, async (t) => {
+    for (const [width, height] of [
+      [1, 500_000],
+      [500_000, 1],
+    ]) {
+      const pixels = new Uint8Array(500_000 * 4).fill(200)
+      for (const fit of [ResizeFit.Cover, ResizeFit.Fill]) {
+        const image = Transformer.fromRgbaPixels(pixels, width, height)[method]({ width: 300, height: 5000, fit })
+        const resized = await image.rawPixels()
+        t.is(resized.length, 300 * 5000 * 4)
+        t.true(resized.every((value) => Math.abs(value - 200) <= 1))
+      }
+    }
+  })
 }
+
+test('fromRgbaPixels() rejects a buffer of the wrong length', (t) => {
+  // One that was too long used to abort the process in `png()` and `blur()`.
+  for (const length of [0, 15, 17, 32]) {
+    for (const input of [new Uint8Array(length), new Uint8ClampedArray(length)]) {
+      t.throws(() => Transformer.fromRgbaPixels(input, 2, 2), { message: /not matched the width and height/ })
+    }
+  }
+  // The sizes overflow 64 bits.
+  for (const size of [2 ** 31, 2 ** 32 - 1]) {
+    t.throws(() => Transformer.fromRgbaPixels(new Uint8Array(0), size, size), { message: /not matched/ })
+  }
+})
 
 // Each of these used to panic inside the encode task, which aborts the whole process.
 const FILTERS = {

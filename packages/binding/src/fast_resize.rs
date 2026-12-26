@@ -4,6 +4,8 @@ use image::DynamicImage;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
+use crate::resize::resizes_width_first;
+
 #[napi]
 #[derive(Default, Clone, Copy)]
 pub enum FastResizeFilter {
@@ -66,6 +68,8 @@ pub enum ResizeFit {
 #[derive(Clone, Copy)]
 pub struct FastResizeOptions {
   pub width: u32,
+  /// Follows the aspect ratio by default. This is an error if the result would be larger than both
+  /// the source and 2^28 pixels (16384x16384).
   pub height: Option<u32>,
   pub filter: Option<FastResizeFilter>,
   pub fit: Option<ResizeFit>,
@@ -122,6 +126,18 @@ pub fn fast_resize(img: DynamicImage, options: FastResizeOptions) -> Result<Imag
         || (height == dst_height && dst_width <= width)));
   let alpha = fr::MulDiv::default();
   if !may_direct_copy {
+    // The resizer needs 48 bytes for every pixel of a side. `Cover` only uses a part of such a source.
+    const MAX_SIDE: u32 = if cfg!(target_pointer_width = "64") {
+      1 << 26
+    } else {
+      1 << 24
+    };
+    if width.max(height) > MAX_SIDE && !matches!(fit, ResizeFit::Cover) {
+      return Err(Error::new(
+        Status::InvalidArg,
+        format!("fastResize() cannot resize {width}x{height}. Use resize() instead"),
+      ));
+    }
     resize_options = resize_options.use_alpha(false);
     // RGB conversion fills alpha with 255. Only the input multiply is an identity: fixed-point
     // convolution can still produce alpha < 255, so opaque sources need the divide below.
@@ -132,7 +148,16 @@ pub fn fast_resize(img: DynamicImage, options: FastResizeOptions) -> Result<Imag
     }
   }
 
-  fr::Resizer::new()
+  let mut resizer = fr::Resizer::new();
+  if matches!(fit, ResizeFit::Fill) && resizes_width_first((width, height), (dst_width, dst_height))
+  {
+    let mut narrow_image = Image::new(dst_width, height, fr::PixelType::U8x4);
+    resizer
+      .resize(&src_image, &mut narrow_image, Some(&resize_options))
+      .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
+    src_image = narrow_image;
+  }
+  resizer
     .resize(&src_image, &mut dst_image, Some(&resize_options))
     .map_err(|err| Error::new(Status::GenericFailure, format!("{err}")))?;
 

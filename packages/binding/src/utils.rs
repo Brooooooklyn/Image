@@ -5,6 +5,10 @@ use napi::bindgen_prelude::*;
 
 use crate::fast_resize::ResizeFit;
 
+/// The largest result of a resize without a height, unless the source is larger. A tiny file can be
+/// 1 pixel wide and thousands high, and scaling that to a width of 1000 runs out of memory.
+const MAX_DERIVED_PIXELS: u64 = 1 << 28;
+
 /// The height and fit to pass to a resize. The height is derived from the source aspect ratio when
 /// the caller left it out.
 pub(crate) fn resize_target(
@@ -29,6 +33,18 @@ pub(crate) fn resize_target(
       "Resizing an empty image requires an explicit height".to_owned(),
     ));
   }
+  let pixels = |width: u64, height: u64| width.saturating_mul(height);
+  let source_pixels = pixels(source_width.into(), source_height.into());
+  let derived_height = pixels(width.into(), source_height.into()) / u64::from(source_width);
+  if pixels(width.into(), derived_height) > source_pixels.max(MAX_DERIVED_PIXELS) {
+    return Err(Error::new(
+      Status::InvalidArg,
+      format!(
+        "Resizing {source_width}x{source_height} to a width of {width} would make it \
+         {derived_height} pixels high. Pass a height to allow this"
+      ),
+    ));
+  }
   match fit {
     // `Inside` treats the size as a bounding box, so only the width may constrain it. A derived
     // height is rounded down and would win over the width: 1000x333 to width 100 gave 99x33.
@@ -36,13 +52,13 @@ pub(crate) fn resize_target(
     // Integer math, because `f32` can land just below the exact value: 22x22 to width 13 gave
     // 13x12.
     ResizeFit::Cover | ResizeFit::Fill => {
-      let height = u64::from(width) * u64::from(source_height) / u64::from(source_width);
-      if height == 0 {
+      if derived_height == 0 {
         // Very wide images still need one row. That row is taller than the aspect ratio allows, so
         // `Cover` would crop most of the width away: scale instead.
         return Ok((1, ResizeFit::Fill));
       }
-      Ok((height.min(u64::from(u32::MAX)) as u32, fit))
+      // Not above `u32::MAX`, because of the limit above.
+      Ok((derived_height as u32, fit))
     }
   }
 }
@@ -115,7 +131,7 @@ mod tests {
       }
       // Rounds down.
       assert_eq!(target((1024, 678), 256, None, fit), (169, true));
-      assert_eq!(target((1, u32::MAX), 2, None, fit), (u32::MAX, true));
+      assert_eq!(target((1, u32::MAX), 1, None, fit), (u32::MAX, true));
     }
   }
 
@@ -163,6 +179,20 @@ mod tests {
       for (width, height) in [(0, 1), (1, 0), (0, 0)] {
         assert!(resize_target(width, height, 1, None, fit).is_err());
       }
+    }
+  }
+
+  #[test]
+  fn resize_target_rejects_a_huge_derived_height() {
+    for fit in FITS {
+      assert!(resize_target(1, 16000, 1024, None, fit).is_err());
+      assert!(resize_target(1, u32::MAX, 2, None, fit).is_err());
+      // 16384 x 16384 is the limit.
+      assert!(target((1, 1), 16384, None, fit).0 >= 16384);
+      assert!(resize_target(1, 1, 16385, None, fit).is_err());
+      // Making a large image smaller is fine, and so is asking for a large one.
+      assert!(resize_target(30000, 30000, 20000, None, fit).is_ok());
+      assert_eq!(target((1, 16000), 1024, Some(7), fit).0, 7);
     }
   }
 }
