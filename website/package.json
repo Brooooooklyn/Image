@@ -17,13 +17,13 @@
     "@fontsource-variable/space-grotesk": "^5.2.10",
     "@napi-rs/image": "1.12.1",
     "@napi-rs/image-wasm32-wasi": "1.16.1",
-    "@void/md": "1.20.1",
-    "@void/react": "1.20.1",
+    "@void/md": "1.21.1",
+    "@void/react": "1.21.1",
     "buffer": "^6.0.0",
     "react": "^19.2.1",
     "react-dom": "^19.2.1",
     "shiki": "^4.6.0",
-    "void": "1.20.1"
+    "void": "1.21.1"
   },
   "devDependencies": {
     "@napi-rs/canvas": "^1.0.0",
