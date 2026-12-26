@@ -109,8 +109,6 @@ jobs:
               export CMAKE_BUILD_PARALLEL_LEVEL=2
               export CC=clang
               export CXX=clang++
-              export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16"
-              export CARGO_PROFILE_RELEASE_LTO="thin"
               export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="clang"
               clang --version
               yarn workspace @napi-rs/image build --target aarch64-apple-darwin --features with_simd
