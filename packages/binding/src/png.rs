@@ -120,6 +120,96 @@ pub struct PNGLosslessOptions {
   pub strip: Option<bool>,
 }
 
+/// `oxipng` allocates whatever size a header claims. 1 GiB is an RGBA image of 16384x16384. Accept
+/// more only from a file that is large itself.
+fn max_image_size(input: &[u8]) -> u128 {
+  const MIN: u128 = if cfg!(target_pointer_width = "64") {
+    1 << 30
+  } else {
+    1 << 29
+  };
+  MIN.max(input.len() as u128 * 100)
+}
+
+/// Check the headers for sizes that need too much memory and for types that `oxipng` cannot handle.
+/// Everything else is left to `oxipng`. Returns whether it may also expand the pixels to 8 bits.
+fn check_headers(input: &[u8]) -> Result<bool> {
+  let error = |message: String| {
+    let message = format!("Optimize failed: {message}");
+    Err(Error::new(Status::InvalidArg, message))
+  };
+  let number = |data: &[u8], offset: usize| {
+    let bytes = data.get(offset..)?.first_chunk::<4>()?;
+    Some(u32::from_be_bytes(*bytes))
+  };
+  // `oxipng` uses the last header, wherever it is.
+  let mut header: &[u8] = &[];
+  let (mut frame_width, mut frame_height) = (0, 0);
+  let mut rest = input.get(8..).unwrap_or_default();
+  while let (Some(length), Some(name)) = (number(rest, 0), rest.get(4..8)) {
+    let Some((data, next)) = rest[8..].split_at_checked(length as usize) else {
+      break;
+    };
+    match name {
+      b"IHDR" => header = data,
+      b"fcTL" => {
+        frame_width = frame_width.max(number(data, 4).unwrap_or(0));
+        frame_height = frame_height.max(number(data, 8).unwrap_or(0));
+      }
+      b"IEND" => break,
+      _ => {}
+    }
+    // Skip the checksum.
+    rest = next.get(4..).unwrap_or_default();
+  }
+  let (Some(width), Some(height), [depth, color_type, ..]) = (
+    number(header, 0),
+    number(header, 4),
+    header.get(8..).unwrap_or_default(),
+  ) else {
+    return Ok(true);
+  };
+  let channels = match color_type {
+    0 | 3 => 1,
+    4 => 2,
+    2 => 3,
+    _ => 4,
+  };
+  // This panics on a thread of `oxipng`, which aborts the process.
+  if *depth < 8 && channels > 1 {
+    return error(format!(
+      "color type {color_type} does not allow a bit depth of {depth}"
+    ));
+  }
+  let fits = |depth: u8| {
+    // `oxipng` needs a byte per row even without a width.
+    let row = (u128::from(width.max(1)) * channels * u128::from(depth)).div_ceil(8);
+    row * u128::from(height) <= max_image_size(input)
+  };
+  if !fits(*depth) {
+    return error(format!(
+      "an image of {width}x{height} needs too much memory"
+    ));
+  }
+  if frame_width > width || frame_height > height {
+    return error("an animation frame is larger than the image".to_owned());
+  }
+  Ok(fits((*depth).max(8)))
+}
+
+fn optimize(input: &[u8], options: &PNGLosslessOptions) -> Result<Vec<u8>> {
+  let mut options = to_oxipng_options(options);
+  if !check_headers(input)? {
+    // To reduce the bit depth or to remove the interlacing, `oxipng` expands the pixels to 8 bits.
+    options.bit_depth_reduction = false;
+    options.interlace = None;
+  }
+  // `oxipng` panics on some invalid files. That must not unwind into Node, which would abort.
+  std::panic::catch_unwind(|| oxipng::optimize_from_memory(input, &options))
+    .map_err(|_| Error::new(Status::InvalidArg, "Optimize failed: invalid PNG file"))?
+    .map_err(|err| Error::new(Status::InvalidArg, format!("Optimize failed {err}")))
+}
+
 #[inline(always)]
 fn to_oxipng_options(opt: &PNGLosslessOptions) -> oxipng::Options {
   oxipng::Options {
@@ -164,12 +254,7 @@ pub fn lossless_compress_png_sync(
   input: Buffer,
   options: Option<PNGLosslessOptions>,
 ) -> Result<Buffer> {
-  let output = oxipng::optimize_from_memory(
-    input.as_ref(),
-    &to_oxipng_options(&options.unwrap_or_default()),
-  )
-  .map_err(|err| Error::new(Status::InvalidArg, format!("Optimize failed {err}")))?;
-  Ok(output.into())
+  Ok(optimize(&input, &options.unwrap_or_default())?.into())
 }
 
 pub struct LosslessPngTask {
@@ -183,8 +268,7 @@ impl Task for LosslessPngTask {
   type JsValue = Buffer;
 
   fn compute(&mut self) -> Result<Self::Output> {
-    oxipng::optimize_from_memory(self.input.as_ref(), &to_oxipng_options(&self.options))
-      .map_err(|err| Error::new(Status::InvalidArg, format!("Optimize failed {err}")))
+    optimize(&self.input, &self.options)
   }
 
   fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -508,7 +592,9 @@ mod tests {
   use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb, Rgba};
   use rgb::FromSlice;
 
-  use super::{PngQuantOptions, decode_rgba8, png_quantize_inner};
+  use super::{
+    PNGLosslessOptions, PngQuantOptions, check_headers, decode_rgba8, optimize, png_quantize_inner,
+  };
   use crate::quantize;
 
   fn encode_png(img: &DynamicImage) -> Vec<u8> {
@@ -906,5 +992,138 @@ mod tests {
     // The fallback path still returns a valid PNG (it is the input, but assert the
     // container contract holds here too).
     assert_valid_png(&out);
+  }
+
+  /// A PNG signature and these chunks, without checksums.
+  fn png_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (name, data) in chunks {
+      png.extend((data.len() as u32).to_be_bytes());
+      png.extend(*name);
+      png.extend(*data);
+      png.extend([0; 4]);
+    }
+    png
+  }
+
+  fn image_header(width: u32, height: u32, depth: u8, color_type: u8) -> Vec<u8> {
+    let mut data = [width.to_be_bytes(), height.to_be_bytes()].concat();
+    data.extend([depth, color_type, 0, 0, 1]);
+    data
+  }
+
+  fn frame_header(width: u32, height: u32) -> Vec<u8> {
+    let mut data = [0, width, height].map(u32::to_be_bytes).concat();
+    data.extend([0; 14]);
+    data
+  }
+
+  #[test]
+  fn check_headers_limits_the_memory() {
+    for (width, height, depth, color_type, valid) in [
+      (16384, 16384, 8, 6, true),
+      (16384, 16385, 8, 6, false),
+      (16384, 16384, 16, 6, false),
+      (92672, 92672, 1, 0, true),
+      (92736, 92736, 1, 0, false),
+      (0, 0, 8, 6, true),
+      (0, u32::MAX, 8, 6, false),
+      (1, u32::MAX, 1, 0, false),
+      // The size of this one overflows 64 bits.
+      (2_142_815_816, 1_076_080_824, 16, 6, false),
+    ] {
+      let image = image_header(width, height, depth, color_type);
+      let png = png_chunks(&[(b"IHDR", &image)]);
+      let result = check_headers(&png);
+      assert_eq!(
+        result.is_ok(),
+        valid,
+        "{width}x{height} {depth} {color_type}"
+      );
+    }
+    // This one is only too large at 8 bits.
+    for (height, expected) in [(32768, true), (32769, false)] {
+      let image = image_header(32768, height, 1, 0);
+      let png = png_chunks(&[(b"IHDR", &image)]);
+      assert_eq!(check_headers(&png).unwrap(), expected);
+    }
+    // A large file may contain a large image.
+    let image = image_header(20000, 20000, 8, 6);
+    let png = png_chunks(&[(b"IHDR", &image), (b"IDAT", &vec![0; 16_000_000])]);
+    assert!(check_headers(&png).is_ok());
+  }
+
+  #[test]
+  fn check_headers_rejects_types_that_make_oxipng_abort() {
+    for depth in [1, 2, 4, 8, 16] {
+      for color_type in [0, 2, 3, 4, 6] {
+        let image = image_header(60, 1, depth, color_type);
+        let png = png_chunks(&[(b"IHDR", &image)]);
+        let valid = depth >= 8 || matches!(color_type, 0 | 3);
+        let result = check_headers(&png);
+        assert_eq!(result.is_ok(), valid, "{depth} {color_type}");
+      }
+    }
+  }
+
+  #[test]
+  fn animation_frames_must_fit_into_the_image() {
+    let image = image_header(20, 10, 8, 6);
+    let huge = image_header(u32::MAX, u32::MAX, 8, 6);
+    for (width, height, valid) in [(20, 10, true), (1, 1, true), (21, 1, false), (1, 11, false)] {
+      let frame = frame_header(width, height);
+      for png in [
+        png_chunks(&[(b"IHDR", &image), (b"fcTL", &frame)]),
+        // The last header counts, even if it comes after the frame.
+        png_chunks(&[(b"IHDR", &huge), (b"fcTL", &frame), (b"IHDR", &image)]),
+        // Not after the end.
+        png_chunks(&[
+          (b"fcTL", &frame),
+          (b"IHDR", &image),
+          (b"IEND", &[]),
+          (b"IHDR", &huge),
+        ]),
+      ] {
+        assert_eq!(check_headers(&png).is_ok(), valid, "{width}x{height}");
+        // Truncated files are left to `oxipng`.
+        for end in 0..png.len() {
+          let _ = check_headers(&png[..end]);
+        }
+      }
+    }
+    let mut endless = png_chunks(&[(b"IHDR", &image)]);
+    endless.extend([0xff; 100]);
+    assert!(check_headers(&endless).is_ok());
+  }
+
+  #[test]
+  fn optimize_returns_an_error_if_oxipng_panics() {
+    let options = PNGLosslessOptions {
+      // Ignores the missing checksums.
+      fix_errors: Some(true),
+      ..Default::default()
+    };
+    let png = encode_png(&DynamicImage::new_rgba8(4, 4));
+    assert!(optimize(&png, &options).is_ok());
+
+    // Content of a single 0.
+    let content = [0x78, 0x01, 1, 1, 0, 0xfe, 0xff, 0, 0, 1, 0, 1];
+    let image = image_header(1, 1, 8, 6);
+    for png in [
+      png_chunks(&[
+        (b"IHDR", &image_header(0, 1, 8, 6)),
+        (b"IDAT", &content),
+        (b"IEND", &[]),
+      ]),
+      png_chunks(&[
+        (b"IHDR", &image),
+        (b"IDAT", &content),
+        (b"fdAT", &[]),
+        (b"IEND", &[]),
+      ]),
+    ] {
+      let error = optimize(&png, &options).unwrap_err();
+      assert_eq!(error.reason, "Optimize failed: invalid PNG file");
+    }
   }
 }

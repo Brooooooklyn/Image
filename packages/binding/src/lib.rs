@@ -39,6 +39,10 @@ mod quantize_simd;
 #[doc(hidden)]
 pub use quantize::{QuantizeConfig, QuantizeOutput, quantize_rgba};
 #[cfg(feature = "binding")]
+mod resize;
+#[cfg(feature = "binding")]
+mod svg;
+#[cfg(feature = "binding")]
 pub mod transformer;
 #[cfg(feature = "binding")]
 mod utils;

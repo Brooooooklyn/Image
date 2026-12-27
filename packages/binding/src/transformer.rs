@@ -11,21 +11,15 @@ use image::{
 use libavif::AvifData;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use resvg::{
-  tiny_skia,
-  usvg::{self, FontdbResolver, Options, Resolvers},
-};
 
 use crate::{
   avif::{AvifConfig, encode_avif_inner},
   fast_resize::{FastResizeOptions, ResizeFit, fast_resize},
   heic::HeicConfig,
   png::PngEncodeOptions,
+  resize::resize,
   utils::{resize_dimensions, resize_target},
 };
-
-static FONT_RESOLVER: once_cell::sync::Lazy<FontdbResolver> =
-  once_cell::sync::Lazy::new(FontdbResolver::system);
 
 pub enum EncodeOptions {
   Png(PngEncodeOptions),
@@ -590,6 +584,8 @@ impl Task for MetadataTask {
 #[derive(Clone, Copy)]
 pub struct ResizeOptions {
   pub width: u32,
+  /// Follows the aspect ratio by default. This is an error if the result would be larger than both
+  /// the source and 2^28 pixels (16384x16384).
   pub height: Option<u32>,
   pub filter: Option<ResizeFilterType>,
   pub fit: Option<ResizeFit>,
@@ -752,12 +748,7 @@ fn apply_transforms(
       height,
       fit.unwrap_or_default(),
     )?;
-    let filter = filter.unwrap_or_default().into();
-    *image = match fit {
-      ResizeFit::Cover => image.resize_to_fill(width, height, filter),
-      ResizeFit::Fill => image.resize_exact(width, height, filter),
-      ResizeFit::Inside => image.resize(width, height, filter),
-    };
+    *image = resize(image, width, height, fit, filter.unwrap_or_default())?;
   }
   if let Some(options) = args.fast_resize {
     let resized_image = fast_resize(std::mem::take(image), options)?;
@@ -1110,6 +1101,9 @@ impl Transformer {
 #[napi]
 impl Transformer {
   #[napi(constructor)]
+  /// The pixels are decoded when they are needed, straight from the memory of `input`. Do not
+  /// change, transfer or resize its buffer while the `Transformer` is in use, or the process may
+  /// crash. Pass a copy instead: `new Uint8Array(input)`.
   pub fn new(input: Uint8Array) -> Transformer {
     Self {
       source: Source::Reusable(Arc::new(ThreadsafeDynamicImage::new(Arc::new(input)))),
@@ -1121,6 +1115,7 @@ impl Transformer {
   /// Create a single-use pipeline with the same transforms as new Transformer(input).
   /// Metadata reads are allowed until the first encode or raw pixel request.
   /// That request consumes the pipeline even on failure or cancellation.
+  /// Do not change, transfer or resize the buffer of `input` before that request is done.
   pub fn once(input: Uint8Array) -> Transformer {
     Self {
       source: Source::Once(RefCell::new(Some(Arc::new(ThreadsafeDynamicImage::new(
@@ -1132,119 +1127,39 @@ impl Transformer {
 
   #[napi]
   /// Support CSS3 color, e.g. rgba(255, 255, 255, .8)
+  /// Throws if rendering the SVG would take more than 8 GiB of memory (2 GiB on 32-bit systems and
+  /// WASM). This is no protection against malicious files.
   pub fn from_svg(input: Either<String, &[u8]>, background: Option<String>) -> Result<Transformer> {
-    let options = Options::default();
-    let resolvers = Resolvers {
-      font: &*FONT_RESOLVER,
-      ..Default::default()
-    };
-    let tree = match input {
-      Either::A(a) => usvg::Tree::from_str(a.as_str(), &options, &resolvers),
-      Either::B(b) => usvg::Tree::from_data(b, &options, &resolvers),
-    }
-    .map_err(|err| Error::from_reason(format!("{err}")))?;
-    let svg_width = tree.size().width();
-    let svg_height = tree.size().height();
-    // (usvg's `Size` is `NonZeroPositiveF32`, so both are > 0 and finite here.)
-    const MIN_SVG_SIZE: f32 = 1000.0;
-    // Upper bound on the rasterized SVG area (~1 GiB of RGBA). Bounds memory for adversarial or
-    // degenerate intrinsic SVG sizes; tune if you need larger native-size SVG rasters.
-    const MAX_SVG_PIXELS: u64 = 1 << 28; // 268_435_456 px
-    // Smallest uniform power-of-two scale whose ROUNDED longer axis reaches `MIN_SVG_SIZE`, for
-    // resize quality. Thresholding on the rounded dimension (not the raw float) avoids needlessly
-    // doubling a value like 999.6 -> 1000. Targeting only the longer axis keeps a thin, high-aspect
-    // SVG (e.g. 1x2000) from exploding into a huge raster. `scale` stays f32 (the render transform
-    // is f32); for an intrinsic size so tiny that `scale` would overflow f32, the loop exits at +inf
-    // and the size is rejected below rather than rendered with a broken transform.
-    let mut scale = 1.0_f32;
-    while scale.is_finite()
-      && (svg_width * scale).round() < MIN_SVG_SIZE
-      && (svg_height * scale).round() < MIN_SVG_SIZE
-    {
-      scale *= 2.0;
-    }
-    // Final integer dimensions, computed in f64 so an f32-overflowed scale or an astronomically large
-    // axis is caught here rather than silently saturating an `as u32` cast.
-    let target_width = (svg_width as f64 * scale as f64).round();
-    let target_height = (svg_height as f64 * scale as f64).round();
-    // Reject degenerate sizes instead of corrupting output: a non-finite product, a sub-pixel axis
-    // that rounds to 0 (rendering it would be an invisible blank), a dimension past u32, or an area
-    // over the budget (tiny-skia's `Pixmap::new` bounds only row width, not total pixels, on 64-bit,
-    // so a huge size aborts the process). NB: 0.5 rounds to 1 and still renders; 0.1 rounds to 0 and
-    // is rejected.
-    if !(target_width.is_finite() && target_height.is_finite())
-      || target_width < 1.0
-      || target_height < 1.0
-      || target_width > u32::MAX as f64
-      || target_height > u32::MAX as f64
-      || (target_width as u64).saturating_mul(target_height as u64) > MAX_SVG_PIXELS
-    {
-      return Err(Error::from_reason(format!(
-        "SVG raster size out of range: source {svg_width}x{svg_height} scaled by {scale}"
-      )));
-    }
-    let target_width = target_width as u32;
-    let target_height = target_height as u32;
-    let mut pix_map = tiny_skia::Pixmap::new(target_width, target_height).ok_or_else(|| {
-      Error::from_reason(format!(
-        "Failed to rasterize SVG at {target_width}x{target_height}"
-      ))
-    })?;
-
-    // Inspired by [resvg-js/src/options.rs/fn create_pixmap](https://github.com/yisibl/resvg-js/blob/475ed45c091ef101f62f274b8a30883440bdfd89/src/options.rs#L185)
-    let background = background
-      .map(|bg| bg.parse::<svgtypes::Color>())
-      .transpose()
-      .map_err(|err| Error::from_reason(format!("{err}")))?;
-    if let Some(bg) = background {
-      let color = tiny_skia::Color::from_rgba8(bg.red, bg.green, bg.blue, bg.alpha);
-      pix_map.fill(color);
-    }
-    resvg::render(
-      &tree,
-      tiny_skia::Transform::from_scale(scale, scale),
-      &mut pix_map.as_mut(),
-    );
-
-    let width = pix_map.width();
-    let height = pix_map.height();
-    // tiny_skia stores premultiplied RGBA; demultiply to straight RGBA before treating the buffer as
-    // an `RgbaImage`, otherwise semi-transparent pixels (rgba backgrounds and antialiased edges) are
-    // darkened. `take_demultiplied` still returns the owned buffer, so the handoff stays copy-free.
-    let data = pix_map.take_demultiplied();
-    let image = RgbaImage::from_vec(width, height, data).ok_or_else(|| {
-      Error::new(
-        Status::InvalidArg,
-        "Rendered SVG pixel buffer does not match its dimensions".to_owned(),
-      )
-    })?;
+    let image = crate::svg::render(input, background)?;
     Ok(transformer_from_rgba8(image, DetectedFormat::Svg))
   }
 
   #[napi]
+  /// `input` must contain at least `width * height * 4` bytes. The rest is ignored.
   pub fn from_rgba_pixels(
     input: Either<&[u8], Uint8ClampedSlice>,
     width: u32,
     height: u32,
   ) -> Result<Transformer> {
-    if let Some(image) = RgbaImage::from_vec(
-      width,
-      height,
-      match input {
-        Either::A(a) => a.to_vec(),
-        Either::B(b) => b.to_vec(),
-      },
-    ) {
-      Ok(transformer_from_rgba8(
-        image,
-        DetectedFormat::Standard(ImageFormat::Png),
-      ))
-    } else {
-      Err(Error::new(
-        Status::InvalidArg,
-        "Input buffer is not matched the width and height".to_string(),
-      ))
-    }
+    let input: &[u8] = match &input {
+      Either::A(input) => input,
+      Either::B(input) => input,
+    };
+    // `RgbaImage` accepts a longer buffer, but some encoders panic on it.
+    let length = usize::try_from(u128::from(width) * u128::from(height) * 4).ok();
+    let pixels = length.and_then(|length| input.get(..length));
+    let image = pixels
+      .and_then(|pixels| RgbaImage::from_vec(width, height, pixels.to_vec()))
+      .ok_or_else(|| {
+        Error::new(
+          Status::InvalidArg,
+          "Input buffer is not matched the width and height".to_string(),
+        )
+      })?;
+    Ok(transformer_from_rgba8(
+      image,
+      DetectedFormat::Standard(ImageFormat::Png),
+    ))
   }
 
   #[napi]
