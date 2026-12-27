@@ -1,6 +1,7 @@
 import { gzipSync } from 'node:zlib'
 
 import { promises as fs } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -233,8 +234,9 @@ const svg = (content, size = 100) =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}">${content}</svg>`
 const embed = (file, size = 100) =>
   `<image width="${size}" height="${size}" href="data:image/svg+xml;base64,${Buffer.from(file).toString('base64')}"/>`
-const hasContent = (file) =>
-  Transformer.fromSvg(file)
+const RECT = '<rect width="100" height="100"/>'
+const hasContent = (file, options) =>
+  Transformer.fromSvg(file, options)
     .rawPixelsSync()
     .some((byte) => byte !== 0)
 
@@ -279,4 +281,33 @@ nativeTest('fromSvg() renders deep nesting instead of crashing', (t) => {
 
 nativeTest('fromSvg() throws if the renderer panics', (t) => {
   t.throws(() => Transformer.fromSvg(svg('<circle r="1e9"/>')), { message: /panicked/ })
+})
+
+test('fromSvg() only loads local images if that is allowed', async (t) => {
+  const directory = await fs.mkdtemp(join(tmpdir(), 'svg-images-'))
+  t.teardown(() => fs.rm(directory, { recursive: true }))
+  const png = join(directory, 'image.png')
+  await fs.writeFile(png, Transformer.fromRgbaPixels(new Uint8Array(4 * 4 * 4).fill(255), 4, 4).pngSync())
+  const linkedSvg = join(directory, 'image.svg')
+  await fs.writeFile(linkedSvg, svg(RECT))
+
+  const image = (href) => `<image width="10" height="10" href="${href}"/>`
+  const filter = `<filter id="f"><feImage href="${png}"/></filter><rect width="10" height="10" filter="url(#f)"/>`
+  for (const content of [image(png), image(linkedSvg), filter]) {
+    t.false(hasContent(svg(content)))
+    t.true(hasContent(svg(content), { loadLocalImages: true }))
+  }
+  for (const options of [null, 'transparent', {}, { loadLocalImages: false }]) {
+    t.false(hasContent(svg(image(png)), options))
+  }
+  // An embedded SVG can never load files.
+  t.false(hasContent(svg(embed(svg(image(png)))), { loadLocalImages: true }))
+})
+
+test('fromSvg() accepts the background as an option', (t) => {
+  const firstPixel = (options) => [...Transformer.fromSvg(svg(''), options).rawPixelsSync().subarray(0, 4)]
+  t.deepEqual(firstPixel('red'), [255, 0, 0, 255])
+  t.deepEqual(firstPixel({ background: 'red' }), [255, 0, 0, 255])
+  t.deepEqual(firstPixel({}), [0, 0, 0, 0])
+  t.throws(() => firstPixel({ background: 'no color' }))
 })

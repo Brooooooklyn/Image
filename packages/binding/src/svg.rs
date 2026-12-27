@@ -20,6 +20,8 @@ use resvg::{
   usvg::{self, FontdbResolver, ImageHrefResolver, Options, Resolvers, Tree},
 };
 
+use crate::transformer::SvgOptions;
+
 mod memory;
 
 static FONT_RESOLVER: once_cell::sync::Lazy<FontdbResolver> =
@@ -30,10 +32,7 @@ fn error(message: impl std::fmt::Display) -> Error {
 }
 
 /// Render an SVG or SVGZ file into straight (not premultiplied) RGBA.
-pub(crate) fn render(
-  input: Either<String, &[u8]>,
-  background: Option<String>,
-) -> Result<RgbaImage> {
+pub(crate) fn render(input: Either<String, &[u8]>, options: SvgOptions) -> Result<RgbaImage> {
   let data = match &input {
     Either::A(text) => text.as_bytes(),
     Either::B(data) => data,
@@ -41,10 +40,13 @@ pub(crate) fn render(
   let usage = Usage::default();
   let decompressed = usage.decompress(data)?;
   let data = decompressed.as_deref().unwrap_or(data);
-  let tree = on_large_stack(usage.add_elements(data), || convert(data, &usage))?;
+  let load_local_images = options.load_local_images.unwrap_or(false);
+  let tree = on_large_stack(usage.add_elements(data), || {
+    convert(data, &usage, load_local_images)
+  })?;
   // Dropping the tree is recursive, too, so it has to move to the other thread.
   let elements = usage.elements.load(Relaxed);
-  on_large_stack(elements, move || rasterize(tree, background))
+  on_large_stack(elements, move || rasterize(tree, options.background))
 }
 
 /// Run `f` with a stack that is large enough to recurse through `elements`, and turn a panic into an
@@ -77,11 +79,11 @@ fn on_large_stack<T>(_elements: usize, f: impl FnOnce() -> Result<T>) -> Result<
   f()
 }
 
-fn convert(data: &[u8], usage: &Usage) -> Result<Tree> {
+fn convert(data: &[u8], usage: &Usage, load_local_images: bool) -> Result<Tree> {
   let text = std::str::from_utf8(data).map_err(|_| error(usvg::Error::NotAnUtf8Str))?;
   let resolvers = Resolvers {
     font: &*FONT_RESOLVER,
-    image_href: image_resolver(usage),
+    image_href: image_resolver(usage, load_local_images),
   };
   let mut options = Options::default();
   if cfg!(target_family = "wasm") {
@@ -137,8 +139,9 @@ impl Usage {
   }
 }
 
-/// Load images like `usvg` does by default, but handle embedded SVG files like the main one.
-fn image_resolver(usage: &Usage) -> ImageHrefResolver<'_> {
+/// Load images like `usvg` does by default, but handle embedded SVG files like the main one, and only
+/// read files if that is allowed.
+fn image_resolver(usage: &Usage, load_local_images: bool) -> ImageHrefResolver<'_> {
   let resolve_data = ImageHrefResolver::default_data_resolver();
   let resolve_string = ImageHrefResolver::default_string_resolver();
   ImageHrefResolver {
@@ -163,6 +166,9 @@ fn image_resolver(usage: &Usage) -> ImageHrefResolver<'_> {
       })
     }),
     resolve_string: Box::new(move |href, options, resolvers| {
+      if !load_local_images {
+        return None;
+      }
       // Reading a device such as /dev/zero, or some files in /proc, never ends. Those files claim to
       // be empty.
       let metadata = options.get_abs_path(href.as_ref()).metadata().ok()?;

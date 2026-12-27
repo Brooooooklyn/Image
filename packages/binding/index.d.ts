@@ -24,11 +24,11 @@ export declare class Transformer {
    */
   static once(input: Uint8Array): Transformer
   /**
-   * Support CSS3 color, e.g. rgba(255, 255, 255, .8)
+   * The background supports CSS3 color, e.g. rgba(255, 255, 255, .8)
    * Throws if rendering the SVG would take more than 8 GiB of memory (2 GiB on 32-bit systems and
    * WASM). This is no protection against malicious files.
    */
-  static fromSvg(input: string | Uint8Array, background?: string | undefined | null): Transformer
+  static fromSvg(input: string | Uint8Array, backgroundOrOptions?: string | SvgOptions | undefined | null): Transformer
   /** `input` must contain at least `width * height * 4` bytes. The rest is ignored. */
   static fromRgbaPixels(input: Uint8Array | Uint8ClampedArray, width: number, height: number): Transformer
   metadata(withExif?: boolean | undefined | null, signal?: AbortSignal | undefined | null): Promise<Metadata>
@@ -752,4 +752,15 @@ export interface ResizeOptions {
   height?: number
   filter?: ResizeFilterType
   fit?: ResizeFit
+}
+
+export interface SvgOptions {
+  /** Support CSS3 color, e.g. rgba(255, 255, 255, .8) */
+  background?: string
+  /**
+   * Load image files from the local disk, e.g. for `<image href="images/logo.png"/>`. Relative
+   * paths start at the current working directory (WASM: at the root of the file system). Only
+   * enable this for SVGs that you trust. Default is `false`, which leaves out such images.
+   */
+  loadLocalImages?: boolean
 }
