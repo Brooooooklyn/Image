@@ -79,13 +79,14 @@ svgtypes          = "0.16"
   default-features = false
   version          = "2"
 
+# This commit builds the SSE4.1 and AVX2 code of libwebp for x86_64 and chooses it at run time. Go
+# back to a version from crates.io when there is one after 0.14.5. Do not enable the features `sse41`
+# and `avx2`: they make all of libwebp require these instructions, which crashes on older CPUs.
 [target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
-# No `avx2`: with Clang, that feature compiles all of libwebp with `-mavx2`, and WebP encoding then
-# crashes on CPUs without AVX2 (see also `.cargo/config.toml`).
-libwebp-sys = { version = "0.14", default-features = false, features = ["std", "parallel", "sse41", "neon"] }
+libwebp-sys = { git = "https://github.com/NoXF/libwebp-sys", rev = "60a4ea0e5e5fa196298775e5f3b21f589b5bfe47", default-features = false, features = ["std", "parallel", "neon"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
-libwebp-sys = { version = "0.14", default-features = false, features = ["std", "parallel", "generate-bindings"] }
+libwebp-sys = { git = "https://github.com/NoXF/libwebp-sys", rev = "60a4ea0e5e5fa196298775e5f3b21f589b5bfe47", default-features = false, features = ["std", "parallel", "generate-bindings"] }
 
 # macOS-only HEIC decode via Apple's ImageIO/CoreGraphics. We ship no HEVC codec — Apple's OS holds
 # the patent license — so all HEIC decoding goes through these OS API bindings. macOS-gated, so
