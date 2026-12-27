@@ -38,7 +38,7 @@ import { Transformer, ResizeFilterType } from '@napi-rs/image'
 const webp = await new Transformer(input).rotate().resize(320, null, ResizeFilterType.Lanczos3).webp(80)
 ```
 
-Read `input` with `readFile` and write the returned `Buffer` with `writeFile`. The encoder is the final async call; there is no `.toBuffer()` step. This example maps the operation, not byte-for-byte or visual equivalence. Verify output dimensions, orientation, metadata, alpha and quality on representative images before migrating. Equal quality numbers do not imply equal visual quality. Aspect-ratio rounding can also differ: for this repository’s EXIF sample, width 320 produces 320×427 with sharp 0.35.2 and 320×426 with `@napi-rs/image` 1.15.0.
+Read `input` with `readFile` and write the returned `Buffer` with `writeFile`. The encoder is the final async call; there is no `.toBuffer()` step. This example maps the operation, not byte-for-byte or visual equivalence. Verify output dimensions, orientation, metadata, alpha and quality on representative images before migrating. Equal quality numbers do not imply equal visual quality. Aspect-ratio rounding can also differ: for this repository’s EXIF sample, width 320 produces 320×427 with sharp 0.35.2 and 320×426 with `@napi-rs/image`.
 
 When supplying both width and height, choose a [`ResizeFit`](/docs/api#resizefit) explicitly. `rotate()` takes an EXIF `Orientation`, not an arbitrary angle in degrees. `composite()` takes one overlay's bytes plus options per call, rather than an array of layers; separable blend modes with translucent inputs can differ from sharp.
 
@@ -50,6 +50,14 @@ import { Transformer } from '@napi-rs/image'
 // background accepts any CSS3 color (including alpha)
 const png = await Transformer.fromSvg(svgString, 'rgba(255,255,255,1)').png()
 ```
+
+Images in the SVG must be embedded as `data:` URLs. To load linked image files from the local disk, for SVGs that you trust:
+
+```ts
+const png = await Transformer.fromSvg(svgString, { background: 'white', loadLocalImages: true }).png()
+```
+
+The options object needs version 1.17.0. Older versions [always load local files](/docs/api#changes-in-1.17.0).
 
 ## From raw RGBA pixels (e.g. blurhash)
 
@@ -124,6 +132,7 @@ try {
 
   In the repository’s historical single-JPEG benchmark on an M1 Max, changing the pool from 4 to 10 increased WebP pipeline throughput from 202 to 431 ops/s. This is not a prediction for other images, versions or machines. See the [benchmark context](https://github.com/Brooooooklyn/Image#performance).
 
+- **Use `Transformer.once(input)`** (from version 1.17.0) if you need exactly one output. It takes less memory than `new Transformer(input)` when transforms are applied.
 - **Use `*Sync` in CLIs and build scripts** where blocking is fine and the per-call overhead of dispatching to the pool isn't worth it.
 - **Set AVIF `speed` explicitly** and compare encode time, size and visual quality. Coordinate codec threads with batch concurrency to avoid oversubscribing the machine.
 

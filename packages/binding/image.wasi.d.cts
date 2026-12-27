@@ -199,7 +199,7 @@ export interface AvifConfig {
   quality?: number
   /** 0-100 scale */
   alphaQuality?: number
-  /** rav1e preset 1 (slow) 10 (fast but crappy), default is 4 */
+  /** 1 (slow) to 10 (fast, but less efficient), default is 5 */
   speed?: number
   /** How many threads should be used (0 = match core count) */
   threads?: number

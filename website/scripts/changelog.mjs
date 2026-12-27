@@ -4,6 +4,11 @@ import { join } from 'node:path'
 const packageName = '@napi-rs/image'
 const locale = 'en'
 
+function fullChangelog(previous, release) {
+  if (!previous) return ''
+  return `**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/${previous.tag_name}...${release.tag_name}`
+}
+
 export async function generateChangelog() {
   const headers = {
     Accept: 'application/vnd.github+json',
@@ -37,12 +42,15 @@ export async function generateChangelog() {
     return
   }
 
+  // Releases that the CI creates have neither a name nor notes, so go by the tag.
   const changelog = releases
-    .filter(({ name }) => name?.startsWith(packageName))
-    .map((release) => {
-      const body = release.body
+    .filter(({ tag_name }) => tag_name.startsWith(`${packageName}@`))
+    .map((release, index, all) => {
+      const body = (release.body || fullChangelog(all[index + 1], release))
         .replace(/&#39;/g, "'")
         .replace(/@([a-zA-Z0-9_-]+)(?=(,| ))/g, '[@$1](https://github.com/$1)')
+        // An automatic link would end at the `...`.
+        .replace(/(\*\*Full Changelog\*\*: )(\S+)/g, '$1[$2]($2)')
       return `## [${release.tag_name}](${release.html_url})
 
 ${new Date(release.published_at).toLocaleDateString(locale)}

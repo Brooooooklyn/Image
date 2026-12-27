@@ -65,7 +65,7 @@ const webpSync = new Transformer(input).webpSync(80)
 
 ## Supported formats
 
-This table describes the published 1.15.0 API. The API processes still images and does not expose animation. Color-type support varies by encoder.
+The API processes still images and does not expose animation. Color-type support varies by encoder. JPEG XL input needs version 1.16.0 or later.
 
 | Format         | Input                          | Output          | Notes                                                               |
 | -------------- | ------------------------------ | --------------- | ------------------------------------------------------------------- |
@@ -87,6 +87,8 @@ This table describes the published 1.15.0 API. The API processes still images an
 
 GIF, OpenEXR and farbfeld codecs are not enabled in the published build. The declared `farbfeld()` and `farbfeldSync()` methods currently reject with an unsupported-format error. See [Format Guides](/docs/formats#heic-and-heif) for HEIC restrictions and [JPEG XL](/docs/formats#jpeg-xl) for how `.jxl` input is decoded.
 
+SVG files can only use embedded images (`data:` URLs), unless you pass `{ loadLocalImages: true }` to load image files from the local disk. **Versions before 1.17.0 always load them**, so do not render untrusted SVGs with those. See [`fromSvg()`](/docs/api#construction).
+
 ## Platforms
 
 Prebuilt native packages are published for:
@@ -106,7 +108,7 @@ Keep npm optional dependencies enabled so the matching native package can be ins
 
 The [playground](/playground) is the reference browser integration. It runs images locally in a dedicated Worker and uses the same async API. Browser integration needs more than the Node.js install:
 
-1. Install `@napi-rs/image-wasm32-wasi` and `buffer`. Keep the WASM and main package versions aligned (for example, both `1.15.0`).
+1. Install `@napi-rs/image-wasm32-wasi` and `buffer`. Keep the WASM and main package versions aligned (both on the same version).
 2. Use a module Worker. Initialize `globalThis.Buffer` before dynamically importing the image module. Use async image methods so the worker can service nested thread requests.
 3. Configure the bundler to emit ES module workers and include the WASI worker and `.wasm` asset. The existing Vite setup aliases `@napi-rs/image` to `@napi-rs/image-wasm32-wasi` and sets `worker: { format: 'es' }`.
 4. Serve over HTTPS (or localhost) with cross-origin isolation. The document needs both headers below; verify `self.crossOriginIsolated === true` and that `SharedArrayBuffer` is available.

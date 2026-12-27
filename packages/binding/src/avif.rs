@@ -10,7 +10,7 @@ pub struct AvifConfig {
   pub quality: Option<u32>,
   /// 0-100 scale
   pub alpha_quality: Option<u32>,
-  /// rav1e preset 1 (slow) 10 (fast but crappy), default is 4
+  /// 1 (slow) to 10 (fast, but less efficient), default is 5
   pub speed: Option<u32>,
   /// How many threads should be used (0 = match core count)
   pub threads: Option<u32>,
@@ -81,7 +81,7 @@ impl From<AvifConfig> for Config {
       // Calculate alphaQuality, this is consistent with cavif.
       // https://github.com/kornelski/cavif-rs/blob/37847b95bb81d4cf90e36b7fab2c7fbbcf95abe2/src/main.rs#L97
       alpha_quality: config.alpha_quality.unwrap_or(90) as u8,
-      // Encoding speed between 1 (best, but slowest) and 10 (fastest, but a blurry mess), the default value is 4.
+      // Encoding speed between 1 (best, but slowest) and 10 (fastest, but a blurry mess), the default value is 5.
       // Speeds 1 and 2 are unbelievably slow, but make files ~3-5% smaller.
       // Speeds 7 and above degrade compression significantly, and are not recommended.
       speed: config.speed.unwrap_or(5) as u8,
