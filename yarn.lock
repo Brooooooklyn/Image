@@ -1091,24 +1091,24 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@fontsource-variable/inter@npm:^5.2.8":
-  version: 5.3.0
-  resolution: "@fontsource-variable/inter@npm:5.3.0"
-  checksum: 10c0/46fbe41e8482a718f99634c8254346c6081d615415059be12e177224c903d688199125967825e75d4b8122668fd83f70880e11d4e02d08c20b503c65fe2a96d1
+"@fontsource-variable/inter@npm:^6.0.0":
+  version: 6.0.0
+  resolution: "@fontsource-variable/inter@npm:6.0.0"
+  checksum: 10c0/416730c2570e681b087e342d4ee2e33cc9e8c104d884e93955a55259cfbc702f3b8b89187056fadbfb57f5a62109ac6e557bec1131922abd041b2b3c8572ca04
   languageName: node
   linkType: hard
 
-"@fontsource-variable/jetbrains-mono@npm:^5.2.8":
-  version: 5.3.0
-  resolution: "@fontsource-variable/jetbrains-mono@npm:5.3.0"
-  checksum: 10c0/ba983321b530a56696b12390a377c79a962376a33359eeda37c9a2141450802e0b630e6c232d90aab0281179e623d01c77d1bc8059ce595fe865fbc6d6022ffb
+"@fontsource-variable/jetbrains-mono@npm:^6.0.0":
+  version: 6.0.0
+  resolution: "@fontsource-variable/jetbrains-mono@npm:6.0.0"
+  checksum: 10c0/c0dd11830d59a8a950c62de209ec242a58d5ee94251b3662ee49d7ef77f20e31a30e77745e9dcebb43f55c996578c7d6d31fcbad2ba95efe858ac9b0ff18ee96
   languageName: node
   linkType: hard
 
-"@fontsource-variable/space-grotesk@npm:^5.2.10":
-  version: 5.3.0
-  resolution: "@fontsource-variable/space-grotesk@npm:5.3.0"
-  checksum: 10c0/5b92b6c2878be04996caf1785bb7b0920e33c097da1d0c3568355a33a63797c809c1f3b14d19711561129cb2273f1c81adadadd8e6af6165b8f70310a0923189
+"@fontsource-variable/space-grotesk@npm:^6.0.0":
+  version: 6.0.0
+  resolution: "@fontsource-variable/space-grotesk@npm:6.0.0"
+  checksum: 10c0/beac27f3349b9f72cec29678782b76afbb7c4d7a91648e63a86f7dc132007053ec8364d978a09425bb426b521a50bcb05e97c82c3dc4ffd1be89677b90f9cd7c
   languageName: node
   linkType: hard
 
@@ -10331,9 +10331,9 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "website@workspace:website"
   dependencies:
-    "@fontsource-variable/inter": "npm:^5.2.8"
-    "@fontsource-variable/jetbrains-mono": "npm:^5.2.8"
-    "@fontsource-variable/space-grotesk": "npm:^5.2.10"
+    "@fontsource-variable/inter": "npm:^6.0.0"
+    "@fontsource-variable/jetbrains-mono": "npm:^6.0.0"
+    "@fontsource-variable/space-grotesk": "npm:^6.0.0"
     "@napi-rs/canvas": "npm:^1.0.0"
     "@napi-rs/image": "npm:1.12.1"
     "@napi-rs/image-wasm32-wasi": "npm:1.17.0"
