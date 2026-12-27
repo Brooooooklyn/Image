@@ -5,7 +5,7 @@ description: 'Core methods and options for @napi-rs/image, with complete TypeScr
 
 # API Reference
 
-This guide covers the main API in 1.17.0. If you use an older version, see [what is different there](#changes-in-1.17.0). The package ships complete [TypeScript declarations](https://github.com/Brooooooklyn/Image/blob/main/packages/binding/index.d.ts), including advanced quantization and compositing options. Everything is exported from the package root:
+This guide covers the main API in 1.17.0. If you use an older version, see [what is different in 1.16.1](#changes-in-1.17.0). The package ships complete [TypeScript declarations](https://github.com/Brooooooklyn/Image/blob/main/packages/binding/index.d.ts), including advanced quantization and compositing options. Everything is exported from the package root:
 
 ```ts
 import {
@@ -289,16 +289,19 @@ EXIF orientation values 1–8: `Horizontal` (1) · `MirrorHorizontal` (2) · `Ro
 
 ## Changes in 1.17.0
 
-These parts of the guide do not apply to older versions. The last column was checked with 1.16.1.
+These parts of the guide do not apply to 1.16.1. For versions before that, also see the [changelog](/changelog).
 
-| API                                                                     | 1.17.0                                                      | Before                                             |
-| ----------------------------------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------- |
-| `Transformer.once()`                                                    | New                                                         | Not available                                      |
-| `fromSvg()`: local image files                                          | Left out, unless `loadLocalImages` is `true`                | **Always loaded**, so do not render untrusted SVGs |
-| `fromSvg()`: second argument                                            | Background or [`SvgOptions`](#svgoptions)                   | Background only; an object throws                  |
-| `fromSvg()`, `losslessCompressPng()`: extreme or broken files           | Throw                                                       | Can crash the process                              |
-| `fromRgbaPixels()`: buffer longer than needed                           | The rest is ignored                                         | `png()` and other encoders can crash the process   |
-| `resize()`, `fastResize()` without a `height`: very long or thin images | Keep the requested width; throw if the result would be huge | Can fail or crash the process                      |
-| `fastResize()` with `ResizeFit.Cover`                                   | Crops around the center                                     | Can crop off-center                                |
-| `blur()`, `unsharpen()`: `sigma` outside 0–1000                         | Throws                                                      | A negative value or `NaN` can crash the process    |
-| `avif()`: grayscale images with transparency                            | Keep the transparency                                       | Come out opaque                                    |
+| API                                                           | 1.17.0                                                      | 1.16.1                                                                                                       |
+| ------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `Transformer.once()`                                          | New                                                         | Not available                                                                                                |
+| Several calls on one `Transformer` at the same time           | Work in parallel                                            | **Throw or crash the process**, so await each call before the next one                                       |
+| `fromSvg()`: local image files                                | Left out, unless `loadLocalImages` is `true`                | **Always loaded**, so do not render untrusted SVGs                                                           |
+| `fromSvg()`: second argument                                  | Background or [`SvgOptions`](#svgoptions)                   | Background only; an object throws                                                                            |
+| `fromSvg()`, `losslessCompressPng()`: extreme or broken files | Throw                                                       | Can crash the process                                                                                        |
+| `fromRgbaPixels()`: buffer longer than needed                 | The rest is ignored                                         | `png()` and other encoders can crash the process                                                             |
+| `resize()`, `fastResize()` without a `height`                 | Keep the requested width; throw if the result would be huge | Can be a few pixels off with `ResizeFit.Inside`; very long or thin images can fail or crash the process      |
+| `fastResize()` with `ResizeFit.Cover`                         | Crops around the center                                     | Can crop off-center                                                                                          |
+| `fastResize()`: translucent images                            | Correct colors                                              | Colors can be wrong where the transparency changes                                                           |
+| `blur()`, `unsharpen()`: `sigma`                              | 0–1000, anything else throws                                | A negative value, `NaN`, or 0 in `unsharpen()` can crash the process; very small values can damage the image |
+| `brighten()`: float images (HDR)                              | Keeps the detail                                            | Rounds to whole numbers                                                                                      |
+| `avif()`: grayscale images with transparency                  | Keep the transparency                                       | Come out opaque                                                                                              |

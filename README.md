@@ -48,7 +48,7 @@ await writeFile('./optimized.jpg', await compressJpeg(jpeg)) // lossless coeffic
 await writeFile('./smaller.jpg', await compressJpeg(jpeg, { quality: 75 })) // lossy re-encode
 ```
 
-For SVG rasterization, AVIF settings, compositing and batch processing, see the [recipes](https://image.napi.rs/docs/recipes), [format guides](https://image.napi.rs/docs/formats) and [repository example](https://github.com/Brooooooklyn/Image/blob/main/example.mjs). Complete TypeScript signatures ship with the package in [index.d.ts](https://github.com/Brooooooklyn/Image/blob/main/packages/binding/index.d.ts). The documentation covers 1.17.0; see [what differs in older versions](https://image.napi.rs/docs/api#changes-in-1.17.0).
+For SVG rasterization, AVIF settings, compositing and batch processing, see the [recipes](https://image.napi.rs/docs/recipes), [format guides](https://image.napi.rs/docs/formats) and [repository example](https://github.com/Brooooooklyn/Image/blob/main/example.mjs). Complete TypeScript signatures ship with the package in [index.d.ts](https://github.com/Brooooooklyn/Image/blob/main/packages/binding/index.d.ts). The documentation covers 1.17.0; see [what is different in 1.16.1](https://image.napi.rs/docs/api#changes-in-1.17.0).
 
 ## Format support
 

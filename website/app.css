@@ -81,8 +81,6 @@ html {
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
   scroll-behavior: smooth;
-  /* Keep the target of a link clear of the sticky header (3.5rem). */
-  scroll-padding-top: 4.5rem;
 }
 body {
   background: var(--color-bg);
@@ -106,6 +104,11 @@ pre {
 }
 .void-md {
   --vmd-link: var(--color-accent);
+}
+/* Keep the target of a link clear of the sticky header (3.5rem). Not with scroll-padding, because
+   then the page also scrolls when a link in the header gets the focus. */
+.void-md :is(h1, h2, h3, h4, h5, h6) {
+  scroll-margin-top: 4.5rem;
 }
 
 /* faint film grain — fixed, decorative, never intercepts pointer events */
