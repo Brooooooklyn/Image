@@ -50,10 +50,7 @@ test('SVG content fills the canvas, not just a corner (issue #159)', (t) => {
   const raw = Transformer.fromSvg(SVG).rawPixelsSync()
 
   // Bounding box of non-transparent (opaque-enough) pixels.
-  let minX = width,
-    minY = height,
-    maxX = -1,
-    maxY = -1
+  let minX = width, minY = height, maxX = -1, maxY = -1
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const alpha = raw[(y * width + x) * 4 + 3]
@@ -85,10 +82,7 @@ test('SVG with fractional non-square size keeps aspect ratio (issue #159)', (t) 
   const { width, height } = new Transformer(png).metadataSync()
   const raw = Transformer.fromSvg(svg).rawPixelsSync()
 
-  let minX = width,
-    minY = height,
-    maxX = -1,
-    maxY = -1
+  let minX = width, minY = height, maxX = -1, maxY = -1
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       if (raw[(y * width + x) * 4 + 3] > 10) {
@@ -102,10 +96,7 @@ test('SVG with fractional non-square size keeps aspect ratio (issue #159)', (t) 
   const bw = maxX - minX + 1
   const bh = maxY - minY + 1
   const aspect = bw / bh
-  t.true(
-    aspect > 0.9 && aspect < 1.1,
-    `circle bbox ${bw}x${bh} aspect ${aspect} should be ~1.0 (not a stretched ellipse)`,
-  )
+  t.true(aspect > 0.9 && aspect < 1.1, `circle bbox ${bw}x${bh} aspect ${aspect} should be ~1.0 (not a stretched ellipse)`)
 })
 
 // Regression for https://github.com/Brooooooklyn/Image/issues/159 (adversarial-review finding 2):
@@ -119,10 +110,7 @@ test('degenerate sub-pixel SVG does not silently render blank (issue #159)', (t)
     const raw = Transformer.fromSvg(svg).rawPixelsSync()
     let hasContent = false
     for (let i = 3; i < raw.length; i += 4) {
-      if (raw[i] > 10) {
-        hasContent = true
-        break
-      }
+      if (raw[i] > 10) { hasContent = true; break }
     }
     t.true(hasContent, 'render must not be fully blank/transparent')
   } catch {
