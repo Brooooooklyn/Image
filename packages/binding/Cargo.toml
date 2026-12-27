@@ -80,7 +80,9 @@ svgtypes          = "0.16"
   version          = "2"
 
 [target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
-libwebp-sys = { version = "0.14", default-features = false, features = ["std", "parallel", "avx2", "sse41", "neon"] }
+# No `avx2`: with Clang, that feature compiles all of libwebp with `-mavx2`, and WebP encoding then
+# crashes on CPUs without AVX2 (see also `.cargo/config.toml`).
+libwebp-sys = { version = "0.14", default-features = false, features = ["std", "parallel", "sse41", "neon"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
 libwebp-sys = { version = "0.14", default-features = false, features = ["std", "parallel", "generate-bindings"] }
