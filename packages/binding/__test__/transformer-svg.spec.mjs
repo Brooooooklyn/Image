@@ -311,3 +311,106 @@ test('fromSvg() accepts the background as an option', (t) => {
   t.deepEqual(firstPixel({}), [0, 0, 0, 0])
   t.throws(() => firstPixel({ background: 'no color' }))
 })
+
+// Compiler and LTO settings have broken the SVG renderer on single platforms, so this uses each part of
+// it once. The first value is the color in the center of the image, which is flat to need few pixels.
+const rect = (attributes) => `<rect width="1000" height="40" ${attributes}/>`
+const filtered = (filter, attributes = 'fill="green"') =>
+  `<filter id="f" x="0" y="0" width="1" height="1">${filter}</filter>${rect(`${attributes} filter="url(#f)"`)}`
+const stops = '<stop stop-color="red"/><stop offset="1" stop-color="blue"/>'
+const light = '<fePointLight x="500" y="20" z="20"/>'
+const SVG_FEATURES = {
+  linearGradient: [[127, 0, 128, 255], `<linearGradient id="g">${stops}</linearGradient>${rect('fill="url(#g)"')}`],
+  radialGradient: [
+    [182, 0, 73, 255],
+    `<radialGradient id="g" fx="0.3">${stops}</radialGradient>${rect('fill="url(#g)"')}`,
+  ],
+  pattern: [
+    [255, 0, 0, 255],
+    `<pattern id="p" width="0.2" height="0.2" patternTransform="rotate(30)">${rect('fill="red"')}</pattern>${rect('fill="url(#p)"')}`,
+  ],
+  mask: [[255, 0, 0, 255], `<mask id="m">${rect('fill="white"')}</mask>${rect('fill="red" mask="url(#m)"')}`],
+  clipPath: [
+    [255, 0, 0, 255],
+    `<clipPath id="c"><circle cx="500" cy="20" r="600"/></clipPath>${rect('fill="red" clip-path="url(#c)"')}`,
+  ],
+  blend: [
+    [227, 180, 61, 255],
+    ['multiply', 'color-dodge', 'soft-light', 'hue', 'luminosity']
+      .map((mode) => rect(`fill="orange" opacity="0.8" style="mix-blend-mode:${mode}"`))
+      .join(''),
+  ],
+  stroke: [
+    [255, 0, 0, 255],
+    '<path d="M0 20C250 0 750 40 1000 20" stroke="red" stroke-width="80" stroke-dasharray="9 1" stroke-linecap="round"/>',
+  ],
+  marker: [
+    [0, 0, 0, 255],
+    `<marker id="k" markerWidth="99" markerHeight="99" overflow="visible"><circle r="60"/></marker><path d="M500 20h1" stroke="red" marker-end="url(#k)"/>`,
+  ],
+  use: [
+    [255, 0, 0, 255],
+    `<symbol id="s" viewBox="0 0 4 4">${rect('fill="red"')}</symbol><use href="#s" width="1000" height="40"/>`,
+  ],
+  feGaussianBlur: [
+    [255, 0, 0, 255],
+    filtered('<feFlood flood-color="red"/><feGaussianBlur stdDeviation="1 3" edgeMode="none"/>'),
+  ],
+  feDropShadow: [[0, 128, 0, 255], filtered('<feDropShadow dx="1" dy="1" stdDeviation="2"/>')],
+  feTurbulence: [
+    [0, 128, 0, 255],
+    filtered('<feTurbulence baseFrequency="0.05" numOctaves="3"/><feBlend in2="SourceGraphic"/>'),
+  ],
+  feDiffuseLighting: [
+    [255, 255, 255, 255],
+    filtered(`<feDiffuseLighting surfaceScale="2">${light}</feDiffuseLighting>`),
+  ],
+  feSpecularLighting: [
+    [255, 255, 255, 255],
+    filtered(
+      `<feSpecularLighting specularExponent="5">${light}</feSpecularLighting><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode/></feMerge>`,
+    ),
+  ],
+  feMorphology: [[0, 128, 0, 255], filtered('<feMorphology operator="dilate" radius="3"/>')],
+  feConvolveMatrix: [
+    [0, 128, 0, 255],
+    filtered('<feConvolveMatrix order="3" kernelMatrix="1 1 1 1 1 1 1 1 1" preserveAlpha="true"/>'),
+  ],
+  feDisplacementMap: [
+    [0, 128, 0, 255],
+    filtered(
+      '<feTurbulence/><feDisplacementMap in="SourceGraphic" scale="0.1"/><feMorphology operator="dilate" radius="2"/>',
+    ),
+  ],
+  feColorMatrix: [
+    [79, 114, 132, 255],
+    filtered('<feColorMatrix type="hueRotate" values="90"/><feColorMatrix type="saturate" values="0.5"/>'),
+  ],
+  feComponentTransfer: [
+    [0, 61, 0, 255],
+    filtered(
+      '<feComponentTransfer><feFuncR type="table" tableValues="0 1"/><feFuncG type="gamma" exponent="2"/><feFuncB type="linear" slope="2"/></feComponentTransfer>',
+    ),
+  ],
+  feComposite: [
+    [153, 104, 0, 204],
+    filtered(
+      '<feFlood flood-color="red" flood-opacity="0.5"/><feComposite in="SourceGraphic" operator="arithmetic" k1="0.1" k2="0.5" k3="0.5"/>',
+    ),
+  ],
+  feTile: [[255, 0, 0, 255], filtered('<feFlood x="0" y="0" width="9" height="9" flood-color="red"/><feTile/>')],
+}
+
+for (const [name, [color, content]] of Object.entries(SVG_FEATURES)) {
+  test(`fromSvg() renders ${name}`, (t) => {
+    const source = `<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="40">${content}</svg>`
+    const pixels = Transformer.fromSvg(source).rawPixelsSync()
+    t.is(pixels.length, 1000 * 40 * 4)
+    const center = (20 * 1000 + 500) * 4
+    const actual = [...pixels.subarray(center, center + 4)]
+    t.true(
+      actual.every((value, i) => Math.abs(value - color[i]) <= 2),
+      `${actual} instead of ${color}`,
+    )
+  })
+}
