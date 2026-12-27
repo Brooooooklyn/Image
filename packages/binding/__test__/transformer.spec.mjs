@@ -448,11 +448,21 @@ for (const method of ['resize', 'fastResize']) {
   })
 }
 
-test('fromRgbaPixels() rejects a buffer of the wrong length', (t) => {
-  // One that was too long used to abort the process in `png()` and `blur()`.
-  for (const length of [0, 15, 17, 32]) {
-    for (const input of [new Uint8Array(length), new Uint8ClampedArray(length)]) {
-      t.throws(() => Transformer.fromRgbaPixels(input, 2, 2), { message: /not matched the width and height/ })
+test('fromRgbaPixels() rejects a short buffer and ignores the rest of a long one', (t) => {
+  for (const type of [Uint8Array, Uint8ClampedArray]) {
+    for (const length of [0, 15]) {
+      t.throws(() => Transformer.fromRgbaPixels(new type(length), 2, 2), {
+        message: /not matched the width and height/,
+      })
+    }
+    const pixels = new type(16).fill(100)
+    const expected = Transformer.fromRgbaPixels(pixels, 2, 2).blur(1).pngSync()
+    for (const length of [17, 32]) {
+      const input = new type(length)
+      input.set(pixels)
+      // This used to abort the process, even without `blur()`.
+      t.deepEqual(Transformer.fromRgbaPixels(input, 2, 2).blur(1).pngSync(), expected)
+      t.notThrows(() => Transformer.fromRgbaPixels(input, 2, 2).pngSync())
     }
   }
   // The sizes overflow 64 bits.

@@ -1127,7 +1127,7 @@ impl Transformer {
 
   #[napi]
   /// Support CSS3 color, e.g. rgba(255, 255, 255, .8)
-  /// Throws if rendering the SVG would take more than 4 GiB of memory (1 GiB on 32-bit systems and
+  /// Throws if rendering the SVG would take more than 8 GiB of memory (2 GiB on 32-bit systems and
   /// WASM). This is no protection against malicious files.
   pub fn from_svg(input: Either<String, &[u8]>, background: Option<String>) -> Result<Transformer> {
     let image = crate::svg::render(input, background)?;
@@ -1135,7 +1135,7 @@ impl Transformer {
   }
 
   #[napi]
-  /// `input` must contain exactly `width * height * 4` bytes.
+  /// `input` must contain at least `width * height * 4` bytes. The rest is ignored.
   pub fn from_rgba_pixels(
     input: Either<&[u8], Uint8ClampedSlice>,
     width: u32,
@@ -1145,15 +1145,17 @@ impl Transformer {
       Either::A(input) => input,
       Either::B(input) => input,
     };
-    // `RgbaImage` accepts a longer buffer, but the encoders panic on it.
-    let is_exact = input.len() as u128 == u128::from(width) * u128::from(height) * 4;
-    let image = is_exact.then(|| RgbaImage::from_vec(width, height, input.to_vec()));
-    let image = image.flatten().ok_or_else(|| {
-      Error::new(
-        Status::InvalidArg,
-        "Input buffer is not matched the width and height".to_string(),
-      )
-    })?;
+    // `RgbaImage` accepts a longer buffer, but some encoders panic on it.
+    let length = usize::try_from(u128::from(width) * u128::from(height) * 4).ok();
+    let pixels = length.and_then(|length| input.get(..length));
+    let image = pixels
+      .and_then(|pixels| RgbaImage::from_vec(width, height, pixels.to_vec()))
+      .ok_or_else(|| {
+        Error::new(
+          Status::InvalidArg,
+          "Input buffer is not matched the width and height".to_string(),
+        )
+      })?;
     Ok(transformer_from_rgba8(
       image,
       DetectedFormat::Standard(ImageFormat::Png),

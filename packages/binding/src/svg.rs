@@ -9,7 +9,7 @@ use std::{
   io::Read,
   sync::{
     Arc, OnceLock,
-    atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    atomic::{AtomicUsize, Ordering::Relaxed},
   },
 };
 
@@ -38,7 +38,7 @@ pub(crate) fn render(
     Either::A(text) => text.as_bytes(),
     Either::B(data) => data,
   };
-  let usage = Usage::new(data);
+  let usage = Usage::default();
   let decompressed = usage.decompress(data)?;
   let data = decompressed.as_deref().unwrap_or(data);
   let tree = on_large_stack(usage.add_elements(data), || convert(data, &usage))?;
@@ -95,29 +95,17 @@ fn convert(data: &[u8], usage: &Usage) -> Result<Tree> {
   }
 }
 
-/// What a file and the SVG images embedded in it use.
+/// About a file and the SVG images embedded in it.
+#[derive(Default)]
 struct Usage {
   /// An upper bound.
   elements: AtomicUsize,
-  decompressed: AtomicU64,
-  max_decompressed: u64,
   /// `usvg` leaves out an image that fails to load. This is for images that must not be left out
   /// silently.
   image_error: OnceLock<String>,
 }
 
 impl Usage {
-  fn new(input: &[u8]) -> Self {
-    /// Gzip shrinks real files to a fifth, but can shrink a file to a thousandth.
-    const MIN_DECOMPRESSED: u64 = 128 * 1024 * 1024;
-    Self {
-      elements: AtomicUsize::new(0),
-      decompressed: AtomicU64::new(0),
-      max_decompressed: MIN_DECOMPRESSED.max(input.len() as u64 * 20),
-      image_error: OnceLock::new(),
-    }
-  }
-
   /// Returns an upper bound for the elements in a file.
   fn add_elements(&self, data: &[u8]) -> usize {
     let elements = data.iter().filter(|byte| **byte == b'<').count();
@@ -127,19 +115,20 @@ impl Usage {
 
   /// The content of a compressed file, or `None` for any other file.
   fn decompress(&self, data: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// Gzip shrinks real files to a fifth, but can shrink a file to a thousandth.
+    const MAX_RATIO: u64 = 20;
+    /// For files with a better ratio.
+    const MAX_SIZE: u64 = 128 * 1024 * 1024;
     if !data.starts_with(&[0x1f, 0x8b]) {
       return Ok(None);
     }
-    let left = self.max_decompressed - self.decompressed.load(Relaxed).min(self.max_decompressed);
+    let max_size = MAX_SIZE.max(data.len() as u64 * MAX_RATIO);
     let mut decompressed = Vec::new();
     flate2::read::GzDecoder::new(data)
-      .take(left + 1)
+      .take(max_size + 1)
       .read_to_end(&mut decompressed)
       .map_err(|_| error(usvg::Error::MalformedGZip))?;
-    self
-      .decompressed
-      .fetch_add(decompressed.len() as u64, Relaxed);
-    if decompressed.len() as u64 > left {
+    if decompressed.len() as u64 > max_size {
       let message = "The decompressed SVG is too large";
       let _ = self.image_error.set(message.to_owned());
       return Err(error(message));

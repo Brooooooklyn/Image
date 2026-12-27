@@ -25,11 +25,11 @@ export declare class Transformer {
   static once(input: Uint8Array): Transformer
   /**
    * Support CSS3 color, e.g. rgba(255, 255, 255, .8)
-   * Throws if rendering the SVG would take more than 4 GiB of memory (1 GiB on 32-bit systems and
+   * Throws if rendering the SVG would take more than 8 GiB of memory (2 GiB on 32-bit systems and
    * WASM). This is no protection against malicious files.
    */
   static fromSvg(input: string | Uint8Array, background?: string | undefined | null): Transformer
-  /** `input` must contain exactly `width * height * 4` bytes. */
+  /** `input` must contain at least `width * height * 4` bytes. The rest is ignored. */
   static fromRgbaPixels(input: Uint8Array | Uint8ClampedArray, width: number, height: number): Transformer
   metadata(withExif?: boolean | undefined | null, signal?: AbortSignal | undefined | null): Promise<Metadata>
   metadataSync(withExif?: boolean | undefined | null): Metadata

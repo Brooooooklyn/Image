@@ -132,8 +132,9 @@ fn max_image_size(input: &[u8]) -> u128 {
 }
 
 /// Check the headers for sizes that need too much memory and for types that `oxipng` cannot handle.
-/// Everything else is left to `oxipng`.
-fn check_headers(input: &[u8], bit_depth_reduction: bool) -> Result<()> {
+/// Everything else is left to `oxipng`. Returns whether it can also reduce the bit depth, because
+/// that expands the pixels to 8 bits first.
+fn check_headers(input: &[u8]) -> Result<bool> {
   let error = |message: String| {
     let message = format!("Optimize failed: {message}");
     Err(Error::new(Status::InvalidArg, message))
@@ -167,7 +168,7 @@ fn check_headers(input: &[u8], bit_depth_reduction: bool) -> Result<()> {
     number(header, 4),
     header.get(8..).unwrap_or_default(),
   ) else {
-    return Ok(());
+    return Ok(true);
   };
   let channels = match color_type {
     0 | 3 => 1,
@@ -181,15 +182,12 @@ fn check_headers(input: &[u8], bit_depth_reduction: bool) -> Result<()> {
       "color type {color_type} does not allow a bit depth of {depth}"
     ));
   }
-  // `oxipng` expands pixels to 8 bits to find a smaller depth.
-  let depth = if bit_depth_reduction {
-    (*depth).max(8)
-  } else {
-    *depth
+  let fits = |depth: u8| {
+    // `oxipng` needs a byte per row even without a width.
+    let row = (u128::from(width.max(1)) * channels * u128::from(depth)).div_ceil(8);
+    row * u128::from(height) <= max_image_size(input)
   };
-  // It needs one byte per row even without a width.
-  let pixels = u128::from(width.max(1)) * u128::from(height.max(1));
-  if pixels * channels * u128::from(depth) / 8 > max_image_size(input) {
+  if !fits(*depth) {
     return error(format!(
       "an image of {width}x{height} needs too much memory"
     ));
@@ -197,12 +195,12 @@ fn check_headers(input: &[u8], bit_depth_reduction: bool) -> Result<()> {
   if frame_width > width || frame_height > height {
     return error("an animation frame is larger than the image".to_owned());
   }
-  Ok(())
+  Ok(fits((*depth).max(8)))
 }
 
 fn optimize(input: &[u8], options: &PNGLosslessOptions) -> Result<Vec<u8>> {
-  let options = to_oxipng_options(options);
-  check_headers(input, options.bit_depth_reduction)?;
+  let mut options = to_oxipng_options(options);
+  options.bit_depth_reduction &= check_headers(input)?;
   // `oxipng` panics on some invalid files. That must not unwind into Node, which would abort.
   std::panic::catch_unwind(|| oxipng::optimize_from_memory(input, &options))
     .map_err(|_| Error::new(Status::InvalidArg, "Optimize failed: invalid PNG file"))?
@@ -1023,29 +1021,33 @@ mod tests {
       (16384, 16384, 8, 6, true),
       (16384, 16385, 8, 6, false),
       (16384, 16384, 16, 6, false),
-      (32768, 32768, 1, 0, true),
-      (32768, 32769, 1, 0, false),
+      (92672, 92672, 1, 0, true),
+      (92736, 92736, 1, 0, false),
       (0, 0, 8, 6, true),
       (0, u32::MAX, 8, 6, false),
+      (1, u32::MAX, 1, 0, false),
       // The size of this one overflows 64 bits.
       (2_142_815_816, 1_076_080_824, 16, 6, false),
     ] {
       let image = image_header(width, height, depth, color_type);
       let png = png_chunks(&[(b"IHDR", &image)]);
-      let result = check_headers(&png, true);
+      let result = check_headers(&png);
       assert_eq!(
         result.is_ok(),
         valid,
         "{width}x{height} {depth} {color_type}"
       );
     }
-    let image = image_header(32768, 32769, 1, 0);
-    let png = png_chunks(&[(b"IHDR", &image)]);
-    assert!(check_headers(&png, false).is_ok());
+    // This one is only too large at 8 bits.
+    for (height, expected) in [(32768, true), (32769, false)] {
+      let image = image_header(32768, height, 1, 0);
+      let png = png_chunks(&[(b"IHDR", &image)]);
+      assert_eq!(check_headers(&png).unwrap(), expected);
+    }
     // A large file may contain a large image.
     let image = image_header(20000, 20000, 8, 6);
     let png = png_chunks(&[(b"IHDR", &image), (b"IDAT", &vec![0; 16_000_000])]);
-    assert!(check_headers(&png, true).is_ok());
+    assert!(check_headers(&png).is_ok());
   }
 
   #[test]
@@ -1055,7 +1057,7 @@ mod tests {
         let image = image_header(60, 1, depth, color_type);
         let png = png_chunks(&[(b"IHDR", &image)]);
         let valid = depth >= 8 || matches!(color_type, 0 | 3);
-        let result = check_headers(&png, true);
+        let result = check_headers(&png);
         assert_eq!(result.is_ok(), valid, "{depth} {color_type}");
       }
     }
@@ -1079,16 +1081,16 @@ mod tests {
           (b"IHDR", &huge),
         ]),
       ] {
-        assert_eq!(check_headers(&png, true).is_ok(), valid, "{width}x{height}");
+        assert_eq!(check_headers(&png).is_ok(), valid, "{width}x{height}");
         // Truncated files are left to `oxipng`.
         for end in 0..png.len() {
-          let _ = check_headers(&png[..end], true);
+          let _ = check_headers(&png[..end]);
         }
       }
     }
     let mut endless = png_chunks(&[(b"IHDR", &image)]);
     endless.extend([0xff; 100]);
-    assert!(check_headers(&endless, true).is_ok());
+    assert!(check_headers(&endless).is_ok());
   }
 
   #[test]

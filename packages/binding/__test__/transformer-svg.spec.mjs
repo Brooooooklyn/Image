@@ -243,6 +243,7 @@ test('fromSvg() rejects a pattern in the wrong units instead of crashing', (t) =
   const pattern = `<pattern id="p" width="4000" height="4000"><rect width="1e6" height="1e6"/></pattern>`
   const file = svg(`${pattern}<rect width="100" height="100" fill="url(#p)"/>`)
   t.throws(() => Transformer.fromSvg(file), { message: /too much memory/ })
+  t.throws(() => Transformer.fromSvg(file.replace('height="4000"', 'height="9e6"')), { message: /too much memory/ })
 })
 
 test('fromSvg() renders a pattern that is much larger than its content', (t) => {
@@ -251,9 +252,9 @@ test('fromSvg() renders a pattern that is much larger than its content', (t) => 
 })
 
 test('fromSvg() rejects nested transparent groups instead of crashing', (t) => {
-  const groups = `${'<g opacity=".9">'.repeat(300)}<rect width="2000" height="2000"/>${'</g>'.repeat(300)}`
-  t.throws(() => Transformer.fromSvg(svg(groups, 2000)), { message: /too much memory/ })
-  t.throws(() => Transformer.fromSvg(svg(embed(svg(groups, 2000), 2000), 2000)), { message: /too much memory/ })
+  const groups = `${'<g opacity=".9">'.repeat(300)}<rect width="3000" height="3000"/>${'</g>'.repeat(300)}`
+  t.throws(() => Transformer.fromSvg(svg(groups, 3000)), { message: /too much memory/ })
+  t.throws(() => Transformer.fromSvg(svg(embed(svg(groups, 3000), 3000), 3000)), { message: /too much memory/ })
 })
 
 test('fromSvg() limits the size of compressed files', (t) => {

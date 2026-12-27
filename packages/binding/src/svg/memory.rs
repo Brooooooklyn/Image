@@ -11,12 +11,12 @@ use resvg::{
   usvg::{ClipPath, Group, ImageKind, Mask, Node, Paint, Path, Pattern, Tree, filter::Filter},
 };
 
-/// 4 GiB, or 1 GiB where a process cannot have more than 4 GiB. One filter on an SVG of 3840x2160
-/// can use almost all of it.
+/// 8 GiB, or 2 GiB where a process cannot have more than 4 GiB. A filter can cover 25 times the size
+/// of the SVG and needs several images, so a common shadow or glow at 3840x2160 can take 5 GiB.
 const MAX_PIXELS: u64 = if cfg!(target_pointer_width = "64") {
-  1 << 30
+  1 << 31
 } else {
-  1 << 28
+  1 << 29
 };
 
 /// Returns an error if rendering `tree` at `width` x `height` takes too much memory.
@@ -118,7 +118,10 @@ impl Checker {
   }
 
   fn path(&self, path: &Path, canvas: &Canvas, transform: Transform, used: u64) -> Result<()> {
-    let fill = path.fill().map(|fill| fill.paint());
+    let bounds = path.data().bounds();
+    // The renderer does not fill horizontal and vertical lines.
+    let has_area = bounds.width() != 0.0 && bounds.height() != 0.0;
+    let fill = path.fill().filter(|_| has_area).map(|fill| fill.paint());
     let stroke = path.stroke().map(|stroke| stroke.paint());
     for paint in fill.into_iter().chain(stroke) {
       if let Paint::Pattern(pattern) = paint
@@ -141,13 +144,15 @@ impl Checker {
     let rect = pattern.rect();
     let width = (rect.width() * sx).round() as u32;
     let height = (rect.height() * sy).round() as u32;
-    let Some(tile) = Canvas::new(width, height) else {
-      return Ok(());
-    };
     // The renderer skips a pattern that is too wide for an image.
     if width > i32::MAX as u32 / 4 {
       return Ok(());
     }
+    let Some(tile) = Canvas::new(width, height) else {
+      // It also skips one that is empty or too high, but creates the image first.
+      let pixels = u64::from(width) * u64::from(height);
+      return self.allocate(used, pixels, 0).map(drop);
+    };
     let tile = Canvas {
       max_filter: canvas.max_filter,
       ..tile
@@ -342,7 +347,7 @@ mod tests {
     let svg = format!(
       r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">{content}</svg>"#
     );
-    convert(svg.as_bytes(), &Usage::new(svg.as_bytes())).unwrap()
+    convert(svg.as_bytes(), &Usage::default()).unwrap()
   }
 
   /// The pixels that rendering needs in addition to an image of 100x100.
@@ -418,6 +423,14 @@ mod tests {
     // No system can provide the whole image.
     let huge = r#"patternUnits="userSpaceOnUse" width="1e8" height="1e9""#;
     assert_eq!(check_svg(&pattern(huge)), Err(TOO_MUCH.to_owned()));
+    // More rows than an `i32` can count.
+    let high = r#"patternUnits="userSpaceOnUse" width="1e8" height="4e9""#;
+    assert_eq!(check_svg(&pattern(high)), Err(TOO_MUCH.to_owned()));
+    let empty = r#"patternUnits="userSpaceOnUse" width="1e-9" height="9""#;
+    assert_eq!(check_svg(&pattern(empty)), Ok(()));
+    let line =
+      pattern(user_space).replace(r#"<rect width="100" height="100""#, r#"<path d="M0 9H90""#);
+    assert_eq!(needed_pixels(&line), 0);
   }
 
   #[test]
