@@ -81,6 +81,8 @@ html {
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
   scroll-behavior: smooth;
+  /* Keep the target of a link clear of the sticky header (3.5rem). */
+  scroll-padding-top: 4.5rem;
 }
 body {
   background: var(--color-bg);

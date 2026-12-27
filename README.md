@@ -29,7 +29,7 @@ const output = await new Transformer(input)
 await writeFile('./output.webp', output)
 ```
 
-`Transformer` accepts encoded bytes, chains transforms, and returns a `Buffer` from an encoder. Read and write files with Node.js APIs. Async encoders run on a background thread pool; `*Sync` variants block the calling thread.
+`Transformer` accepts encoded bytes, chains transforms, and returns a `Buffer` from an encoder. Read and write files with Node.js APIs. Async encoders run on a background thread pool; `*Sync` variants block the calling thread. Do not change, transfer or resize an input buffer while it is in use, because [that can crash the process](https://image.napi.rs/docs/api#construction).
 
 ## Optimize without changing formats
 
@@ -48,11 +48,11 @@ await writeFile('./optimized.jpg', await compressJpeg(jpeg)) // lossless coeffic
 await writeFile('./smaller.jpg', await compressJpeg(jpeg, { quality: 75 })) // lossy re-encode
 ```
 
-For SVG rasterization, AVIF settings, compositing and batch processing, see the [recipes](https://image.napi.rs/docs/recipes), [format guides](https://image.napi.rs/docs/formats) and [repository example](https://github.com/Brooooooklyn/Image/blob/main/example.mjs). Complete TypeScript signatures ship with the package in [index.d.ts](https://github.com/Brooooooklyn/Image/blob/main/packages/binding/index.d.ts).
+For SVG rasterization, AVIF settings, compositing and batch processing, see the [recipes](https://image.napi.rs/docs/recipes), [format guides](https://image.napi.rs/docs/formats) and [repository example](https://github.com/Brooooooklyn/Image/blob/main/example.mjs). Complete TypeScript signatures ship with the package in [index.d.ts](https://github.com/Brooooooklyn/Image/blob/main/packages/binding/index.d.ts). The documentation covers 1.17.0; see [what differs in older versions](https://image.napi.rs/docs/api#changes-in-1.17.0).
 
 ## Format support
 
-The following describes the published 1.15.0 API. It processes still images; it does not expose an animation pipeline. Color-type support varies by encoder.
+The package processes still images; it does not expose an animation pipeline. Color-type support varies by encoder. JPEG XL input needs version 1.16.0 or later.
 
 | Format         | Input                          | Output          | Notes                                                               |
 | -------------- | ------------------------------ | --------------- | ------------------------------------------------------------------- |
@@ -73,6 +73,8 @@ The following describes the published 1.15.0 API. It processes still images; it 
 | Raw pixels     | `Transformer.fromRgbaPixels()` | `rawPixels()`   | Input: RGBA8; output: native-endian bytes in the image's color type |
 
 GIF, OpenEXR and farbfeld codecs are not enabled in the published build. Although `farbfeld()` / `farbfeldSync()` appear in the API, they currently reject with an unsupported-format error. JPEG XL is decoded by the bundled pure-Rust [jxl-rs](https://github.com/libjxl/jxl-rs) decoder on every platform, including WebAssembly; it has no encoder, so there is no `.jxl()` output. See the [JPEG XL guide](https://image.napi.rs/docs/formats#jpeg-xl).
+
+SVG files can only use embedded images (`data:` URLs), unless you pass `{ loadLocalImages: true }` to load image files from the local disk. **Versions before 1.17.0 always load them**, so do not render untrusted SVGs with those. See [`fromSvg()`](https://image.napi.rs/docs/api#construction).
 
 ## Platforms
 
@@ -115,7 +117,7 @@ Follow the [browser setup guide](https://image.napi.rs/docs#browser-webassembly)
 
 ## Performance
 
-These are historical results already recorded in this repository, not a new benchmark of 1.15.0. The [benchmark script](https://github.com/Brooooooklyn/Image/blob/main/bench/bench.mjs) uses one EXIF JPEG (`with-exif.jpg`), applies orientation, resizes to width 225, and encodes WebP (quality 75) or AVIF (quality 70, 4:2:0). Work is submitted concurrently up to the CPU count.
+These are historical results already recorded in this repository, not a new benchmark of the current version. The [benchmark script](https://github.com/Brooooooklyn/Image/blob/main/bench/bench.mjs) uses one EXIF JPEG (`with-exif.jpg`), applies orientation, resizes to width 225, and encodes WebP (quality 75) or AVIF (quality 70, 4:2:0). Work is submitted concurrently up to the CPU count.
 
 Recorded hardware: **Apple M1 Max**, macOS **12.3.1**, arm64. Node.js and package versions were not recorded with the results.
 

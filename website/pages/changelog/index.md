@@ -4,6 +4,104 @@ title: 'Changelog'
 
 # @napi-rs/image
 
+## [@napi-rs/image@1.16.1](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.16.1)
+
+12/8/2026
+
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.16.0...@napi-rs/image@1.16.1](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.16.0...@napi-rs/image@1.16.1)
+
+## [@napi-rs/image@1.16.0](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.16.0)
+
+10/27/2026
+
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.15.0...@napi-rs/image@1.16.0](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.15.0...@napi-rs/image@1.16.0)
+
+## [@napi-rs/image@1.15.0](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.15.0)
+
+9/17/2026
+
+## What's Changed
+* chore: bump up @napi-rs/image-wasm32-wasi version to v1.14.0 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/222
+* feat(transformer): add composite() with sharp blend modes, gravity, tiling (#138) by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/223
+* chore: bump up all non-major dependencies to v4.3.2 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/224
+* fix(playground): accept SVG input by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/225
+* chore: bump up actions/checkout action to v7 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/228
+* chore: bump up all non-major dependencies to v0.10.1 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/226
+* chore: bump up all non-major dependencies to v0.10.4 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/229
+* chore: bump up electron version to v43 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/227
+* chore: bump up all non-major dependencies to v0.10.5 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/230
+* chore: bump up all non-major dependencies to v0.10.8 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/231
+* chore: bump up all non-major dependencies by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/232
+* chore: bump up @napi-rs/cli version to v3.7.3 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/234
+* chore: bump up typescript version to v7 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/233
+* chore: bump up actions/setup-node action to v7 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/236
+* chore: bump up debian Docker tag to bullseye-20260713 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/235
+* chore: bump up all non-major dependencies to v4.3.3 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/237
+* chore: bump up @napi-rs/cli version to v3.7.4 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/238
+* chore: upgrade @napi-rs/cli to 3.8.3 by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/243
+* chore: bump up chalk version to v6 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/239
+* chore: bump up all non-major dependencies by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/240
+* chore: bump up CodSpeedHQ/action action to v5 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/241
+* chore: bump up lerna version to v10 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/242
+* chore: bump up electron version to v44 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/245
+* chore: bump up all non-major dependencies by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/244
+* chore: bump up cmake version to v4 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/247
+* perf(quantize): ~1.5-2x faster quantizer + Oklab/Ostromoukhov quality pass, SIMD verified on x86/ARM by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/249
+* chore: bump up @napi-rs/cli version to v3.10.3 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/248
+
+
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.14.0...@napi-rs/image@1.15.0](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.14.0...@napi-rs/image@1.15.0)
+
+## [@napi-rs/image@1.14.0](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.14.0)
+
+6/26/2026
+
+## Highlights
+
+### 🖼️ Native HEIC on macOS and Windows
+This release adds native HEIC decode/encode on **both** macOS (Apple ImageIO, #214) and Windows (WIC, #221) — using each OS's built-in codec. No bundled HEVC codec, so zero added license or patent-pool exposure. Note: the Windows backend is 8-bit, opaque-only, and exposes a Lossless mode.
+
+### 🎚️ `opacity(factor)` transformer
+New `opacity(factor)` scales the alpha channel by a factor, making whole-image transparency adjustments a one-liner (#42).
+
+### 🧭 SVG fixes
+- SVG content now scales to fill the upscaled raster instead of leaving padding (#159).
+- `metadata()` now reflects pending transforms, and the SVG format reports as `"svg"` (#158).
+
+## What's Changed
+* chore: bump up all non-major dependencies by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/213
+* feat(heic): macOS-native HEIC decode + encode via Apple ImageIO by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/214
+* fix(svg): scale SVG content to fill the upscaled raster (#159) by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/215
+* chore: bump up Rust crate criterion to v5 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/216
+* fix(transformer): metadata() reflects pending transforms; SVG format "svg" (#158) by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/218
+* chore: bump up actions/cache action to v6 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/217
+* chore: bump up all non-major dependencies by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/219
+* feat(transformer): add opacity(factor) to scale the alpha channel (#42) by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/220
+* feat(heic): Windows WIC backend for HEIC decode/encode by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/221
+
+
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.13.0...@napi-rs/image@1.14.0](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.13.0...@napi-rs/image@1.14.0)
+
+
+## [@napi-rs/image@1.13.0](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.13.0)
+
+6/22/2026
+
+## What's Changed
+* feat(website): migrate to Void + editorial/technical redesign by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/202
+* chore: bump up buffer version to v6 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/203
+* feat(website): OG image redesign — warm-dark/rust + browser/WASM by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/204
+* chore: bump up actions/checkout action to v7 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/205
+* fix: `detect_gamma_from_png_info()` by [@tobynguyen27](https://github.com/tobynguyen27) in https://github.com/Brooooooklyn/Image/pull/207
+* feat(png): clean-room MIT pngQuantize, drop GPL imagequant by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/208
+* perf(binding): runtime-dispatched 4-lane SIMD for the pngQuantize nearest-palette argmin by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/211
+* docs: pngQuantize research & implementation history by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/212
+
+## New Contributors
+* [@tobynguyen27](https://github.com/tobynguyen27) made their first contribution in https://github.com/Brooooooklyn/Image/pull/207
+
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.12.1...@napi-rs/image@1.13.0](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.12.1...@napi-rs/image@1.13.0)
+
 ## [@napi-rs/image@1.12.1](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.12.1)
 
 6/16/2026
@@ -41,7 +139,7 @@ title: 'Changelog'
 * fix(wasm): rebuild against emnapi 1.11.1 + 16MB stack so threaded codecs work in browser by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/201
 
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.12.0...@napi-rs/image@1.12.1
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.12.0...@napi-rs/image@1.12.1](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.12.0...@napi-rs/image@1.12.1)
 
 ## [@napi-rs/image@1.12.0](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.12.0)
 
@@ -73,7 +171,7 @@ title: 'Changelog'
 * [@styfle](https://github.com/styfle) made their first contribution in https://github.com/Brooooooklyn/Image/pull/156
 * [@aervxa](https://github.com/aervxa) made their first contribution in https://github.com/Brooooooklyn/Image/pull/161
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.11.2...@napi-rs/image@1.12.0
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.11.2...@napi-rs/image@1.12.0](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.11.2...@napi-rs/image@1.12.0)
 
 ## [@napi-rs/image@1.11.2](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.11.2)
 
@@ -84,7 +182,7 @@ title: 'Changelog'
 * chore: bump up Rust crate libwebp-sys to 0.13 by @renovate[bot] in https://github.com/Brooooooklyn/Image/pull/143
 
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.11.1...@napi-rs/image@1.11.2
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.11.1...@napi-rs/image@1.11.2](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.11.1...@napi-rs/image@1.11.2)
 
 ## [@napi-rs/image@1.11.1](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.11.1)
 
@@ -95,7 +193,7 @@ title: 'Changelog'
 * chore: upgrade to NAPI-RS 3.0 stable by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/142
 
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.11.0...@napi-rs/image@1.11.1
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.11.0...@napi-rs/image@1.11.1](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.11.0...@napi-rs/image@1.11.1)
 
 ## [@napi-rs/image@1.11.0](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.11.0)
 
@@ -107,7 +205,7 @@ title: 'Changelog'
 ## New Contributors
 * [@vsn4ik](https://github.com/vsn4ik) made their first contribution in https://github.com/Brooooooklyn/Image/pull/137
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.10.0...@napi-rs/image@1.11.0
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.10.0...@napi-rs/image@1.11.0](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.10.0...@napi-rs/image@1.11.0)
 
 ## [@napi-rs/image@1.10.0](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.10.0)
 
@@ -121,7 +219,7 @@ title: 'Changelog'
 * chore(image): use slice rather than Uint8Array by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/134
 
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.9.2...@napi-rs/image@1.10.0
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.9.2...@napi-rs/image@1.10.0](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.9.2...@napi-rs/image@1.10.0)
 
 ## [@napi-rs/image@1.9.2](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.9.2)
 
@@ -138,7 +236,7 @@ title: 'Changelog'
 ## New Contributors
 * [@kyranet](https://github.com/kyranet) made their first contribution in https://github.com/Brooooooklyn/Image/pull/94
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.9.1...@napi-rs/image@1.9.2
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.9.1...@napi-rs/image@1.9.2](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.9.1...@napi-rs/image@1.9.2)
 
 ## [@napi-rs/image@1.9.1](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.9.1)
 
@@ -149,7 +247,7 @@ title: 'Changelog'
 * fix(image): wasm fallback logic in js-binding file by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/88
 
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.9.0...@napi-rs/image@1.9.1
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.9.0...@napi-rs/image@1.9.1](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.9.0...@napi-rs/image@1.9.1)
 
 ## [@napi-rs/image@1.9.0](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.9.0)
 
@@ -160,7 +258,7 @@ title: 'Changelog'
 * feat: upgrade resvg by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/86
 
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.8.0...@napi-rs/image@1.9.0
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.8.0...@napi-rs/image@1.9.0](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.8.0...@napi-rs/image@1.9.0)
 
 ## [@napi-rs/image@1.8.0](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.8.0)
 
@@ -174,7 +272,7 @@ title: 'Changelog'
 * feat: add wasm build by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/81
 
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.7.0...@napi-rs/image@1.8.0
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.7.0...@napi-rs/image@1.8.0](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.7.0...@napi-rs/image@1.8.0)
 
 ## [@napi-rs/image@1.7.0](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.7.0)
 
@@ -197,7 +295,7 @@ title: 'Changelog'
 ## New Contributors
 * [@renovate](https://github.com/renovate) made their first contribution in https://github.com/Brooooooklyn/Image/pull/58
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.6.1...@napi-rs/image@1.7.0
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.6.1...@napi-rs/image@1.7.0](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.6.1...@napi-rs/image@1.7.0)
 
 ## [@napi-rs/image@1.6.1](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.6.1)
 
@@ -212,7 +310,7 @@ title: 'Changelog'
 ## New Contributors
 * [@ggallon](https://github.com/ggallon) made their first contribution in https://github.com/Brooooooklyn/Image/pull/47
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.6.0...@napi-rs/image@1.6.1
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.6.0...@napi-rs/image@1.6.1](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.6.0...@napi-rs/image@1.6.1)
 
 ## [@napi-rs/image@1.6.0](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.6.0)
 
@@ -225,7 +323,7 @@ title: 'Changelog'
 ## New Contributors
 * [@KhafraDev](https://github.com/KhafraDev) made their first contribution in https://github.com/Brooooooklyn/Image/pull/41
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.5.1...@napi-rs/image@1.6.0
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.5.1...@napi-rs/image@1.6.0](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.5.1...@napi-rs/image@1.6.0)
 
 ## [@napi-rs/image@1.5.1](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.5.1)
 
@@ -244,7 +342,7 @@ title: 'Changelog'
 
 ## [@napi-rs/image@1.5.0](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.5.0)
 
-1/17/2023
+1/16/2023
 
 ## Core updates
 
@@ -312,7 +410,7 @@ writeFileSync(
 ## New Contributors
 * [@liby](https://github.com/liby) made their first contribution in https://github.com/Brooooooklyn/Image/pull/32
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.4.4...@napi-rs/image@1.5.0
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.4.4...@napi-rs/image@1.5.0](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.4.4...@napi-rs/image@1.5.0)
 
 ## [@napi-rs/image@1.4.4](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.4.4)
 
@@ -322,7 +420,7 @@ writeFileSync(
 * chore(image): fix android build by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/30
 
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.4.3...@napi-rs/image@1.4.4
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.4.3...@napi-rs/image@1.4.4](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.4.3...@napi-rs/image@1.4.4)
 
 ## [@napi-rs/image@1.4.3](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.4.3)
 
@@ -332,7 +430,7 @@ writeFileSync(
 * Update oxipng by [@Brooooooklyn](https://github.com/Brooooooklyn) in https://github.com/Brooooooklyn/Image/pull/29
 
 
-**Full Changelog**: https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.4.2...@napi-rs/image@1.4.3
+**Full Changelog**: [https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.4.2...@napi-rs/image@1.4.3](https://github.com/Brooooooklyn/Image/compare/@napi-rs/image@1.4.2...@napi-rs/image@1.4.3)
 
 ## [@napi-rs/image@1.4.2](https://github.com/Brooooooklyn/Image/releases/tag/%40napi-rs/image%401.4.2)
 

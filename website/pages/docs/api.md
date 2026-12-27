@@ -5,7 +5,7 @@ description: 'Core methods and options for @napi-rs/image, with complete TypeScr
 
 # API Reference
 
-This guide covers the main API in 1.15.0. The package ships complete [TypeScript declarations](https://github.com/Brooooooklyn/Image/blob/main/packages/binding/index.d.ts), including advanced quantization and compositing options. Everything is exported from the package root:
+This guide covers the main API in 1.17.0. If you use an older version, see [what is different there](#changes-in-1.17.0). The package ships complete [TypeScript declarations](https://github.com/Brooooooklyn/Image/blob/main/packages/binding/index.d.ts), including advanced quantization and compositing options. Everything is exported from the package root:
 
 ```ts
 import {
@@ -54,7 +54,7 @@ It supports the same transforms, metadata and encoders. The first encode or `raw
 
 `fromSvg()` renders right away. It throws if that would take more than 8 GiB of memory (2 GiB on 32-bit systems and WASM), or if a compressed file expands to more than 128 MiB and 20 times its own size.
 
-Images inside the SVG must be embedded as `data:` URLs. Files on the local disk, like `<image href="images/logo.png"/>`, are left out unless you set [`loadLocalImages`](#svgoptions). Images on the web are never loaded.
+Images inside the SVG must be embedded as `data:` URLs. Files on the local disk, like `<image href="images/logo.png"/>`, are left out unless you set [`loadLocalImages`](#svgoptions). Images on the web are never loaded. **Versions before 1.17.0 always load local files**, so do not render untrusted SVGs with those.
 
 > **`fromSvg()` is no sandbox.** A small malicious file can still use up memory and processor time. Render untrusted SVGs in a separate process with a time and memory limit, and do not enable `loadLocalImages` for them.
 
@@ -173,8 +173,6 @@ compressJpegSync(input: Uint8Array, options?: JpegCompressOptions | null): Buffe
 | `threads`           | `number`            | CPU count | `0` asks the codec to select automatically                                 |
 | `chromaSubsampling` | `ChromaSubsampling` | `Yuv444`  | `Yuv420` reduces chroma resolution; compare output quality                 |
 
-The implementation uses `speed: 5` in 1.15.0; older declaration comments say 4. Set the value explicitly when comparing outputs.
-
 ### `HeicConfig`
 
 | Field      | Type     | Default                               | Notes                                          |
@@ -288,3 +286,19 @@ EXIF orientation values 1–8: `Horizontal` (1) · `MirrorHorizontal` (2) · `Ro
 ### `JsColorType`
 
 `L8` (0) · `La8` (1) · `Rgb8` (2) · `Rgba8` (3) · `L16` (4) · `La16` (5) · `Rgb16` (6) · `Rgba16` (7) · `Rgb32F` (8) · `Rgba32F` (9).
+
+## Changes in 1.17.0
+
+These parts of the guide do not apply to older versions. The last column was checked with 1.16.1.
+
+| API                                                                     | 1.17.0                                                      | Before                                             |
+| ----------------------------------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------- |
+| `Transformer.once()`                                                    | New                                                         | Not available                                      |
+| `fromSvg()`: local image files                                          | Left out, unless `loadLocalImages` is `true`                | **Always loaded**, so do not render untrusted SVGs |
+| `fromSvg()`: second argument                                            | Background or [`SvgOptions`](#svgoptions)                   | Background only; an object throws                  |
+| `fromSvg()`, `losslessCompressPng()`: extreme or broken files           | Throw                                                       | Can crash the process                              |
+| `fromRgbaPixels()`: buffer longer than needed                           | The rest is ignored                                         | `png()` and other encoders can crash the process   |
+| `resize()`, `fastResize()` without a `height`: very long or thin images | Keep the requested width; throw if the result would be huge | Can fail or crash the process                      |
+| `fastResize()` with `ResizeFit.Cover`                                   | Crops around the center                                     | Can crop off-center                                |
+| `blur()`, `unsharpen()`: `sigma` outside 0–1000                         | Throws                                                      | A negative value or `NaN` can crash the process    |
+| `avif()`: grayscale images with transparency                            | Keep the transparency                                       | Come out opaque                                    |

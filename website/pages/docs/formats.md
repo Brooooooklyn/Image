@@ -37,7 +37,7 @@ const avif = await new Transformer(png).avif({
 - **`quality`:** 0–100, default 80. Quality 100 alone does not guarantee a pixel-identical RGB/RGBA round trip: color conversion, chroma subsampling and alpha quality also matter.
 - **`alphaQuality`:** 0–100, default 90; controlled independently of color quality.
 - **`chromaSubsampling`:** `Yuv444` by default. `Yuv420` reduces chroma resolution, which can reduce size but may affect colored edges and text. Compare it visually before choosing it.
-- **`speed`:** 1–10, with 5 used by the 1.15.0 implementation. Higher values favor encoding speed over compression efficiency. Set it explicitly for reproducible comparisons.
+- **`speed`:** 1–10, default 5. Higher values favor encoding speed over compression efficiency. Set it explicitly for reproducible comparisons.
 - **`threads`:** defaults to the CPU count; `0` requests automatic selection by the codec. Tune this together with the number of images processed concurrently.
 
 The published decoder produces 8-bit pixels, and RGB/RGBA encoding converts higher-bit-depth inputs to 8-bit. Do not use this path when you need to preserve 10/16-bit color precision. In the browser, use the [async Worker integration](/docs#browser-webassembly); it supports threaded WASM and is not a main-thread script.
@@ -69,7 +69,7 @@ await compressJpeg(jpegBytes, { quality: 75 })
 
 ## JPEG XL
 
-JPEG XL input (`.jxl`, as a bare codestream or in the JPEG XL container) is decoded on every platform, including browser/WASM builds, by the bundled pure-Rust [jxl-rs](https://github.com/libjxl/jxl-rs) decoder. There is no JPEG XL encoder, so there is no `.jxl()` output method: decode JPEG XL and encode to another format. `metadata().format` is `'jxl'`.
+From version 1.16.0, JPEG XL input (`.jxl`, as a bare codestream or in the JPEG XL container) is decoded on every platform, including browser/WASM builds, by the bundled pure-Rust [jxl-rs](https://github.com/libjxl/jxl-rs) decoder. There is no JPEG XL encoder, so there is no `.jxl()` output method: decode JPEG XL and encode to another format. `metadata().format` is `'jxl'`.
 
 ```ts
 import { Transformer } from '@napi-rs/image'
