@@ -35,7 +35,7 @@ new Transformer(input: Uint8Array)
 Transformer.once(input: Uint8Array): Transformer
 
 // CSS3 colors are accepted for the SVG background, e.g. 'rgba(255,255,255,.8)'
-Transformer.fromSvg(input: string | Uint8Array, background?: string | null): Transformer
+Transformer.fromSvg(input: string | Uint8Array, backgroundOrOptions?: string | SvgOptions | null): Transformer
 
 Transformer.fromRgbaPixels(input: Uint8Array | Uint8ClampedArray, width: number, height: number): Transformer
 ```
@@ -54,7 +54,9 @@ It supports the same transforms, metadata and encoders. The first encode or `raw
 
 `fromSvg()` renders right away. It throws if that would take more than 8 GiB of memory (2 GiB on 32-bit systems and WASM), or if a compressed file expands to more than 128 MiB and 20 times its own size.
 
-> **`fromSvg()` is no sandbox.** A small malicious file can still use up memory and processor time, and `<image href="...">` reads image files from the local disk. Render untrusted SVGs in a separate process with a time and memory limit.
+Images inside the SVG must be embedded as `data:` URLs. Files on the local disk, like `<image href="images/logo.png"/>`, are left out unless you set [`loadLocalImages`](#svgoptions). Images on the web are never loaded.
+
+> **`fromSvg()` is no sandbox.** A small malicious file can still use up memory and processor time. Render untrusted SVGs in a separate process with a time and memory limit, and do not enable `loadLocalImages` for them.
 
 ### Metadata
 
@@ -218,6 +220,17 @@ Requires macOS or Windows with the OS codec. See the [HEIC guide](/docs/formats#
 | `maxQuality`    | `number` | `99`    | 0–100                                           |
 | `speed`         | `number` | `5`     | 1–10, higher = faster but lower quality         |
 | `posterization` | `number` | —       | Least-significant bits to drop (retro palettes) |
+
+### `SvgOptions`
+
+| Option            | Type      | Default | Description                                                                                                                                                                                         |
+| ----------------- | --------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `background`      | `string`  | —       | CSS3 color, e.g. `'rgba(255,255,255,.8)'`. Transparent by default.                                                                                                                                  |
+| `loadLocalImages` | `boolean` | `false` | Load image files from the local disk that the SVG links to. Relative paths start at the current working directory (WASM: at the root of the file system). Only enable this for SVGs that you trust. |
+
+```ts
+Transformer.fromSvg(svg, { background: 'white', loadLocalImages: true })
+```
 
 ### `ResizeOptions` / `FastResizeOptions`
 

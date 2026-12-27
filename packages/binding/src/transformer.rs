@@ -592,6 +592,17 @@ pub struct ResizeOptions {
 }
 
 #[napi(object)]
+#[derive(Default)]
+pub struct SvgOptions {
+  /// Support CSS3 color, e.g. rgba(255, 255, 255, .8)
+  pub background: Option<String>,
+  /// Load image files from the local disk, e.g. for `<image href="images/logo.png"/>`. Relative
+  /// paths start at the current working directory (WASM: at the root of the file system). Only
+  /// enable this for SVGs that you trust. Default is `false`, which leaves out such images.
+  pub load_local_images: Option<bool>,
+}
+
+#[napi(object)]
 #[derive(Clone, Default)]
 pub struct CompositeOptions {
   /// Pixel offset from the top edge. Provide both `top` and `left` together;
@@ -1126,11 +1137,22 @@ impl Transformer {
   }
 
   #[napi]
-  /// Support CSS3 color, e.g. rgba(255, 255, 255, .8)
+  /// The background supports CSS3 color, e.g. rgba(255, 255, 255, .8)
   /// Throws if rendering the SVG would take more than 8 GiB of memory (2 GiB on 32-bit systems and
   /// WASM). This is no protection against malicious files.
-  pub fn from_svg(input: Either<String, &[u8]>, background: Option<String>) -> Result<Transformer> {
-    let image = crate::svg::render(input, background)?;
+  pub fn from_svg(
+    input: Either<String, &[u8]>,
+    background_or_options: Option<Either<String, SvgOptions>>,
+  ) -> Result<Transformer> {
+    let options = match background_or_options {
+      Some(Either::A(background)) => SvgOptions {
+        background: Some(background),
+        ..Default::default()
+      },
+      Some(Either::B(options)) => options,
+      None => SvgOptions::default(),
+    };
+    let image = crate::svg::render(input, options)?;
     Ok(transformer_from_rgba8(image, DetectedFormat::Svg))
   }
 

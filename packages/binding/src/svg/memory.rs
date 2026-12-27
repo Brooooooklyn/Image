@@ -347,7 +347,7 @@ mod tests {
     let svg = format!(
       r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">{content}</svg>"#
     );
-    convert(svg.as_bytes(), &Usage::default()).unwrap()
+    convert(svg.as_bytes(), &Usage::default(), false).unwrap()
   }
 
   /// The pixels that rendering needs in addition to an image of 100x100.
