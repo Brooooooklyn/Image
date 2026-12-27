@@ -132,8 +132,7 @@ fn max_image_size(input: &[u8]) -> u128 {
 }
 
 /// Check the headers for sizes that need too much memory and for types that `oxipng` cannot handle.
-/// Everything else is left to `oxipng`. Returns whether it can also reduce the bit depth, because
-/// that expands the pixels to 8 bits first.
+/// Everything else is left to `oxipng`. Returns whether it may also expand the pixels to 8 bits.
 fn check_headers(input: &[u8]) -> Result<bool> {
   let error = |message: String| {
     let message = format!("Optimize failed: {message}");
@@ -200,7 +199,11 @@ fn check_headers(input: &[u8]) -> Result<bool> {
 
 fn optimize(input: &[u8], options: &PNGLosslessOptions) -> Result<Vec<u8>> {
   let mut options = to_oxipng_options(options);
-  options.bit_depth_reduction &= check_headers(input)?;
+  if !check_headers(input)? {
+    // To reduce the bit depth or to remove the interlacing, `oxipng` expands the pixels to 8 bits.
+    options.bit_depth_reduction = false;
+    options.interlace = None;
+  }
   // `oxipng` panics on some invalid files. That must not unwind into Node, which would abort.
   std::panic::catch_unwind(|| oxipng::optimize_from_memory(input, &options))
     .map_err(|_| Error::new(Status::InvalidArg, "Optimize failed: invalid PNG file"))?

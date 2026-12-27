@@ -157,7 +157,7 @@ compressJpeg(input: Uint8Array, options?: JpegCompressOptions | null): Promise<B
 compressJpegSync(input: Uint8Array, options?: JpegCompressOptions | null): Buffer
 ```
 
-`losslessCompressPng()` rejects images that take more than 1 GiB uncompressed (512 MiB on 32-bit systems and WASM), like 16384×16385 RGBA pixels, unless the file has at least 1% of that size. 1-, 2- and 4-bit images that would exceed this at 8 bits keep their bit depth.
+`losslessCompressPng()` rejects images that take more than 1 GiB uncompressed (512 MiB on 32-bit systems and WASM), like 16384×16385 RGBA pixels, unless the file has at least 1% of that size. 1-, 2- and 4-bit images that would exceed this at 8 bits keep their bit depth and interlacing.
 
 ## Option types
 
