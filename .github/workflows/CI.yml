@@ -361,37 +361,6 @@ jobs:
           name: bindings-freebsd
           path: packages/*/*.node
           if-no-files-found: error
-  # Temporary: compare fat and thin LTO on macOS arm64. Removed before the merge.
-  compare-lto-svg:
-    name: Compare SVG rendering with fat and thin LTO
-    needs:
-      - build
-    runs-on: macos-latest
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-      - name: Download the addon of this run (fat LTO)
-        uses: actions/download-artifact@v8
-        with:
-          name: bindings-aarch64-apple-darwin
-          path: fat
-      - name: Download the addon of main (thin LTO)
-        uses: actions/download-artifact@v8
-        with:
-          name: bindings-aarch64-apple-darwin
-          path: thin
-          run-id: 52102471505
-          github-token: ${{ github.token }}
-      - name: Render the SVG files of resvg with both
-        run: |
-          uname -m; ls -l fat thin
-          git clone -q --depth 1 --branch v0.51.0 https://github.com/linebender/resvg "$RUNNER_TEMP/resvg"
-          node .github/svg-compare.cjs "$(find thin -name '*.node')" "$(find fat -name '*.node')" "$RUNNER_TEMP/resvg/crates/resvg/tests/tests"
   test-macOS-windows-binding:
     name: Test bindings on ${{ matrix.settings.target }} - node@${{ matrix.node }}
     needs:
