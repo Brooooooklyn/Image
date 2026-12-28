@@ -9,8 +9,8 @@ rustflags = ["-C", "target-feature=+avx2"]
 # binary on pre-AVX2 x86_64 hosts. Keep the SIMD floor OFF for distributed x86_64 builds.
 [target.x86_64-unknown-linux-musl]
 rustflags = ["-C", "target-feature=-crt-static"]
-[target.aarch64-unknown-linux-gnu]
-rustflags = ["-C", "target-feature=+crc"]
+# aarch64-unknown-linux-gnu has NO `target-feature=+crc` for the same reason: CRC32 is optional
+# in ARMv8.0, and crc32fast, zlib-rs and libdeflate already detect it at run time.
 [target.aarch64-unknown-linux-musl]
 linker = "aarch64-linux-musl-gcc"
 rustflags = ["-C", "target-feature=-crt-static"]
