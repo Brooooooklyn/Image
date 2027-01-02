@@ -16,7 +16,7 @@
     "@fontsource-variable/jetbrains-mono": "^6.0.0",
     "@fontsource-variable/space-grotesk": "^6.0.0",
     "@napi-rs/image": "1.12.1",
-    "@napi-rs/image-wasm32-wasi": "1.17.0",
+    "@napi-rs/image-wasm32-wasi": "1.17.1",
     "@void/md": "1.22.0",
     "@void/react": "1.22.0",
     "buffer": "^6.0.0",
